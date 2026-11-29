@@ -206,6 +206,14 @@ $sc.Save()
 
 ---
 
+## 多机协作
+
+- 远程仓库：`git@github.com:xienanbo/videobox.git`
+- 克隆：`git clone git@github.com:xienanbo/videobox.git`
+- 每台机器生成自己的 SSH key：`ssh-keygen -t ed25519 -C "videobox@<machine>"`，把 `.pub` 内容加到 GitHub → Settings → SSH and GPG keys
+- 构建前设置项目工具链：`rustup override set stable-x86_64-pc-windows-msvc`
+- 提交前确认 `target/`、截图和日志没有进入暂存区（`.gitignore` 已排除）
+
 ## 数据与配置
 
 | 路径 | 内容 |
