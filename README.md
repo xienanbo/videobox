@@ -182,6 +182,24 @@ powershell -ExecutionPolicy Bypass -File make-icon.ps1
 
 ## 安装 / 卸载
 
+### 安装包（推荐）
+
+直接运行 `dist\VideoBox-Setup-0.1.0.exe`：
+
+- 安装到 `C:\Program Files\VideoBox`
+- 创建开始菜单快捷方式，可选桌面快捷方式
+- 自带卸载程序（设置 → 应用 → VideoBox）
+- 需要 WebView2 Runtime（Windows 11 自带；缺失时安装器会提示）
+- 未签名，SmartScreen 提示时选择“更多信息 → 仍要运行”
+
+SHA256：
+
+```text
+76527F9D6164CCBF3B0EED5A08564F079139A7C057839D0721C6C86154FC0816
+```
+
+### 脚本安装（开发用）
+
 安装脚本需要管理员权限（写入 Program Files）：
 
 ```powershell
@@ -202,7 +220,17 @@ $sc.IconLocation = 'C:\Program Files\VideoBox\VideoBox.ico,0'
 $sc.Save()
 ```
 
-卸载：退出程序，删除 `C:\Program Files\VideoBox` 和桌面快捷方式；如需彻底清除登录数据，再删除 `%LOCALAPPDATA%\VideoBox`。
+卸载：优先用安装包自带卸载程序；脚本安装可删除 `C:\Program Files\VideoBox` 和快捷方式；彻底清除登录数据再删除 `%LOCALAPPDATA%\VideoBox`。
+
+### 重新生成安装包
+
+需要 Inno Setup 6：
+
+```powershell
+ISCC.exe installer\videobox.iss
+```
+
+输出 `dist\VideoBox-Setup-<version>.exe`。
 
 ---
 
@@ -239,6 +267,10 @@ videobox/
 ├─ videobox.rc        # 图标资源定义
 ├─ make-icon.ps1      # 生成图标
 ├─ install.ps1        # 管理员安装到 Program Files
+├─ installer/
+│  └─ videobox.iss    # Inno Setup 安装脚本
+├─ dist/
+│  └─ VideoBox-Setup-0.1.0.exe
 ├─ probe-play.ps1     # 开发用：播放时内存/CPU 采样
 ├─ Cargo.toml
 └─ README.md
