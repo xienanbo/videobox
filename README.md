@@ -1,0 +1,279 @@
+# VideoBox
+
+<p align="center"><img src="assets/preview-256.png" width="96" alt="VideoBox icon"></p>
+
+一个只为看视频而生的极简 Windows 视频壳。固定四个站点——**腾讯视频 / 爱奇艺 / 优酷 / 哔哩哔哩**，专用 profile 保持登录，单窗口、无地址栏、无扩展和多余功能，尽量压低内存和 CPU。
+
+技术栈是 **Rust + wry / WebView2**（Edge Chromium 内核），不是从零实现的浏览器引擎。程序本身约 900KB，复用系统自带的 WebView2 运行时。
+
+- 开发/验证环境：Windows 11、WebView2 Runtime 158+、i5-8250U / 8GB / UHD 620、1920×1080 @125%
+- 当前状态：个人自用版本，已安装到本机并验证四站登录态、1080P 播放、全屏/最大化/拖拽
+
+---
+
+## 功能
+
+### 站点与首页
+- 本地启动页：腾讯视频、爱奇艺、优酷、哔哩哔哩四个大卡片
+- 专用持久 profile，扫码登录一次后长期保持（cookie/localStorage 都在本地 profile）
+- Alt+1..4 直接切站，Alt+H 回首页
+
+### 自绘标题栏（40px）
+- 左侧：**菜单按钮 → 渐变播放 logo → 当前站点短名**
+- 右侧：**全屏 → 最小化 → 最大化/还原 → 关闭**
+- 窗口和任务栏图标与桌面快捷方式同款（exe 内嵌图标 + `WM_SETICON`）
+- 标题栏空白处/logo/站点名可拖动窗口；双击空白处切换最大化/还原
+- 最大化状态下拖动标题栏会先还原再继续跟随鼠标
+
+### 左侧站点抽屉
+- 鼠标悬停或点击左上角菜单，左侧浮出 248px 深的抽屉，列出四个站点 + 首页，当前站点高亮
+- 抽屉是 `position: fixed` 覆盖层，**不改变站点页面尺寸**，也不影响视频播放布局
+- 点空白处、× 或 Esc 关闭
+
+### 全屏与最大化分离
+- **全屏按钮**：隐藏标题栏和任务栏，内容铺满整个屏幕；鼠标移到屏幕顶部（≤2px）标题栏浮出覆盖，移开后自动隐藏
+- **最大化/还原按钮**：保留任务栏，还原时窗口变为显示器 80% 大小并居中
+- 全屏偏好写入 `%LOCALAPPDATA%\VideoBox\settings.txt`（`1` 全屏 / `0` 正常），下次启动生效
+- 站点播放器自己的 HTML 全屏也会被接管，退出后按当前偏好恢复
+
+### 资源优化
+- 广告/追踪域名拦截：WebView2 `WebResourceRequested` 返回 403，名单保守，只拦常见广告/统计域
+- 弹幕默认关闭：
+  - 腾讯：自动点播放器的"关闭弹幕"开关，设置会持久化
+  - B 站：改写 `bpx_player_profile` 的 `dmSetting` + CSS 兜底
+- 全局隐藏原生滚动条（`::-webkit-scrollbar` 宽高 0 + `scrollbar-width: none`），滚轮/键盘滚动照常
+- 最小化时切到 WebView2 `MemoryUsageLevel::Low`
+- 开启 `--autoplay-policy=no-user-gesture-required`，播放器自动续播
+
+### 其他
+- 单实例：重复点快捷方式只聚焦已有窗口，不会因 profile 冲突报错退出
+- 新窗口请求（`window.open`）改为当前窗口打开
+- Alt+←/→ 前进后退，Alt+R 刷新
+
+---
+
+## 键盘快捷键
+
+| 快捷键 | 作用 |
+|---|---|
+| `Alt+1` / `2` / `3` / `4` | 腾讯 / 爱奇艺 / 优酷 / B 站 |
+| `Alt+H` | 回首页 |
+| `Alt+←` / `Alt+→` | 后退 / 前进 |
+| `Alt+R` | 刷新当前页 |
+| `Esc` | 关闭左侧抽屉（抽屉打开时） |
+| 双击标题栏空白处 | 最大化 / 还原 |
+
+---
+
+## 实测数据
+
+测试条件：腾讯视频 1080P、弹幕关闭、广告拦截开启、release 构建，测量私有内存与 8 逻辑核心的 CPU 占用。
+
+| 场景 | 总私有内存 | CPU |
+|---|---:|---:|
+| 原 Edge 会话（1080P，28 个扩展，约 45 分钟） | 2.76 GB | ~1.9% |
+| VideoBox（单 WebView 版本，1080P） | **0.82 GB** | **~1.6%** |
+
+> 当前版本增加了 40px 标题栏的第二个 WebView，未重新测整机总量，预计比 0.82GB 高约 50–100MB。浏览器内核的页面 renderer 本身仍是大头（约 0.4–0.8GB），壳和 UI 只占很小一部分。
+
+---
+
+## 技术架构
+
+```text
+┌─────────────────────────────────────────────────────────┐
+│ 无边框 tao Window（最大化 / 全屏由 Win32 控制）          │
+│ ┌─────────────────────────────────────────────────────┐ │
+│ │ bar WebView（本地 HTML，40px 高）                   │ │
+│ │ ☰  logo  站点名            [全屏][最小化][最大化][×]│ │
+│ └─────────────────────────────────────────────────────┘ │
+│ ┌─────────────────────────────────────────────────────┐ │
+│ │ content WebView（站点 / 本地首页）                  │ │
+│ │  - 注入脚本：抽屉、滚动条、弹幕、快捷键、顶部悬停   │ │
+│ │  - Rust 侧：广告拦截、全屏事件、标题同步             │ │
+│ └─────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 两个子 WebView
+
+wry 的窗口只自动调整"非 child" WebView 的尺寸；这里两个 WebView 都用 `build_as_child` 创建，由 Rust 在 `WindowEvent::Resized` 里手动 `set_bounds`：
+
+- 正常模式：bar `(0, 0, W, 40)`，content `(0, 40, W, H-40)`
+- 全屏模式：content `(0, 0, W, H)`，bar 默认隐藏；鼠标到顶部时显示 bar 覆盖层，content 尺寸不变
+
+### IPC 协议
+
+bar → Rust：
+
+```text
+win:min / win:close / win:fullscreen / win:maximize / win:drag
+drawer:show / drawer:toggle / bar:hide
+nav:<url> / home
+```
+
+content → Rust：
+
+```text
+nav:<url> / home / bar:show
+```
+
+Rust → WebView（`evaluate_script`）：
+
+```text
+__vbSetTitle(name) / __vbSetMaximized(bool) / __vbSetFullscreen(bool)
+__vbDrawerShow(bool) / __vbDrawerToggle() / __vbSetBarOverlay(px)
+```
+
+### Windows 平台的几个坑
+
+无边框窗口 + WebView2 IPC 回调里，很多常规调用会被忽略，实际采用的是：
+
+- **最大化/还原**：`SetWindowPlacement`（`set_maximized` 在回调里不生效）
+- **最小化**：`CloseWindow(hwnd)`（`ShowWindow` / `set_minimized` 被吞）
+- **拖动窗口**：工作线程轮询 `GetCursorPos` + `GetAsyncKeyState(VK_LBUTTON)` + `SetWindowPos`（系统 MoveLoop 起不来）
+- **窗口图标**：`WM_SETICON`，图标来自 exe 内嵌资源（`build.rs` + `videobox.rc`）
+- **单实例**：命名 mutex + `FindWindowW("VideoBox")` 聚焦已有窗口
+
+另外，wry 注入的 `window.ipc` 是只读全局对象，页面脚本里不能声明同名 `var ipc`，否则监听器会在调用处静默抛错（本项目 bar 页使用 `vbIpc`）。
+
+---
+
+## 构建
+
+### 前置
+
+- Windows 10/11
+- WebView2 Runtime（Win11 自带；Win10 可安装 Evergreen Runtime）
+- Rust stable
+- **Visual Studio Build Tools 2022**：C++ 工作负载 + Windows SDK（wry/webview2-com 在 Windows 上按 MSVC 构建）
+
+本机全局 rustup 默认是 GNU（另一个项目在用），本项目通过项目级 override 固定 MSVC：
+
+```powershell
+rustup override set stable-x86_64-pc-windows-msvc
+cargo build --release
+```
+
+产物：`target\release\videobox.exe`（strip 后约 900KB）。
+
+### 依赖
+
+| crate | 版本 | 用途 |
+|---|---|---|
+| wry | 0.58 | WebView2 封装 |
+| tao | 0.38 | 窗口/事件循环 |
+| webview2-com | 0.39 | 广告拦截、全屏事件 |
+| windows | 0.62 | Win32 API（窗口/图标/拖拽） |
+| anyhow | 1 | 错误处理 |
+| embed-resource | 3 | 构建期嵌入图标资源 |
+
+### 图标
+
+`assets/VideoBox.ico` 是由 `make-icon.ps1` 生成的多尺寸 ICO（16–256，PNG 压缩），`build.rs` 通过 `videobox.rc` 把它嵌入 exe。重新生成：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File make-icon.ps1
+```
+
+输出：`assets/VideoBox.ico`、`assets/preview-256.png`。
+
+---
+
+## 安装 / 卸载
+
+安装脚本需要管理员权限（写入 Program Files）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+它会把 `videobox.exe` 和 `VideoBox.ico` 复制到 `C:\Program Files\VideoBox`。
+
+桌面快捷方式（安装脚本不自动创建，可手动或用下面的 PowerShell）：
+
+```powershell
+$desktop = [Environment]::GetFolderPath('Desktop')
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut((Join-Path $desktop 'VideoBox.lnk'))
+$sc.TargetPath = 'C:\Program Files\VideoBox\videobox.exe'
+$sc.WorkingDirectory = 'C:\Program Files\VideoBox'
+$sc.IconLocation = 'C:\Program Files\VideoBox\VideoBox.ico,0'
+$sc.Save()
+```
+
+卸载：退出程序，删除 `C:\Program Files\VideoBox` 和桌面快捷方式；如需彻底清除登录数据，再删除 `%LOCALAPPDATA%\VideoBox`。
+
+---
+
+## 数据与配置
+
+| 路径 | 内容 |
+|---|---|
+| `%LOCALAPPDATA%\VideoBox\profile` | WebView2 用户数据：登录 cookie、localStorage、缓存 |
+| `%LOCALAPPDATA%\VideoBox\settings.txt` | 全屏偏好：`1` 全屏 / `0` 正常 |
+
+- **备份登录**：关闭程序后复制整个 `profile` 目录即可（cookie 用 Windows DPAPI 加密，只在本机/本用户可解密）
+- **清除登录**：关闭程序后删除 `profile`
+- **调试**：设置环境变量 `VIDEOBOX_CDP_PORT=9333` 后启动，可在 `http://127.0.0.1:9333/json` 看到两个页面目标（标题栏 + 内容）。不要用不同参数再启动第二个实例，WebView2 会拒绝共享同一 profile
+
+---
+
+## 目录结构
+
+```text
+videobox/
+├─ src/main.rs        # 全部 Rust 逻辑（窗口、两个 WebView、注入脚本、Win32）
+├─ assets/
+│  ├─ VideoBox.ico    # 多尺寸图标（构建时嵌入 exe）
+│  └─ preview-256.png # README/预览用
+├─ build.rs           # 构建期嵌入图标资源
+├─ videobox.rc        # 图标资源定义
+├─ make-icon.ps1      # 生成图标
+├─ install.ps1        # 管理员安装到 Program Files
+├─ probe-play.ps1     # 开发用：播放时内存/CPU 采样
+├─ Cargo.toml
+└─ README.md
+```
+
+> 目录里的 `shot*.png`、`launch-err.log`、`stderr.log`、`bar-page.png` 是本地调试产物，不属于项目源码。
+
+---
+
+## 已知限制
+
+- **没有窗口边缘拖拽缩放**：目前只能拖动标题栏移动窗口；最大化/还原和全屏可用
+- 正常模式启动时默认最大化，还原尺寸固定为显示器的 80%（不记忆上次窗口大小/位置）
+- 站点改版可能让弹幕选择器、抽屉注入点失效，需要按新 DOM 调整
+- 贴片广告多数是服务端拼进视频流的，浏览器层拦不掉；本项目只拦页面广告/追踪请求
+- WebView2 的 DRM/Widevine 兼容性只验证了免费 1080P；会员 4K/DRM 片源未系统测试
+- 无自动更新，无代码签名；首次运行可能触发 SmartScreen 提示
+- 仅支持 Windows；单实例 mutex 是会话级（同一用户会话内）
+
+---
+
+## 故障排查
+
+| 现象 | 排查 |
+|---|---|
+| 启动后立刻退出 | 检查 WebView2 Runtime；是否已有实例以不同 `VIDEOBOX_CDP_PORT` 参数占用了 profile；看 `stderr.log`/事件查看器 |
+| 登录态丢失 | `%LOCALAPPDATA%\VideoBox\profile` 是否被清理/移动；cookie 是否过期 |
+| 弹幕没关 | 站点播放器改版，检查 `main.rs` 里 `INIT_SCRIPT` 的弹幕开关选择器 |
+| 无法切换站点 | 菜单/抽屉依赖注入脚本；站点 CSP 或 DOM 大改时需调整 |
+| 重复启动无反应 | 设计如此：会聚焦已有窗口；若窗口被最小化会先还原 |
+
+---
+
+## 隐私说明
+
+- VideoBox 本身不收集、不上传任何数据；广告拦截名单在本地匹配
+- 站点自身的 cookie、请求和统计行为与在普通浏览器中一致
+- 登录凭据保存在本机 `%LOCALAPPDATA%\VideoBox\profile`，请注意该目录的访问权限
+
+---
+
+## 许可
+
+[MIT License](LICENSE)。
+
+分发/商用前请自行确认 WebView2、编解码专利和站点条款。

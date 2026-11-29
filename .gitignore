@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# Local logs / crash dumps
+*.log
+*.pdb
+
+# Local test screenshots (keep assets/preview-256.png for the README)
+/shot*.png
+/bar-page.png
+
+# Editor / IDE
+/.vs/
+/.vscode/
+/.idea/
+*.user
