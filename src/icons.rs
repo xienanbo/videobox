@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use tao::event_loop::EventLoopProxy;
-use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 
 use crate::UserEvent;
@@ -44,6 +43,13 @@ const SITES: &[Site] = &[
         urls: &[
             "https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png",
             "https://www.bilibili.com/favicon.ico",
+        ],
+    },
+    Site {
+        key: "mgtv",
+        urls: &[
+            "https://static.hitv.com/pc/icons/icon_64x64.1b7ca7.png",
+            "https://www.mgtv.com/favicon.ico",
         ],
     },
 ];

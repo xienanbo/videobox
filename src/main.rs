@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tao::{
     event::{Event, WindowEvent},
@@ -23,6 +25,30 @@ mod update;
 
 const BAR_HEIGHT: f64 = 40.0;
 
+// 两个 WebView：启动页（主）与后台预载的上次站点
+const WEBVIEW_MAIN: u8 = 0;
+const WEBVIEW_PRELOAD: u8 = 1;
+static PRELOAD_TITLE: Mutex<String> = Mutex::new(String::new());
+
+// 预载页在不可见时静音并暂停音频，避免后台出声
+const PRELOAD_MUTE_JS: &str = r##"(function () {
+  if (window.top !== window) return;
+  function muteAll() {
+    if (document.visibilityState !== 'hidden') return;
+    try {
+      var els = document.querySelectorAll('video,audio');
+      for (var i = 0; i < els.length; i++) { if (!els[i].muted) els[i].muted = true; }
+    } catch (e) {}
+  }
+  document.addEventListener('play', function (e) {
+    if (document.visibilityState === 'hidden' && e.target && e.target.muted === false) {
+      try { e.target.muted = true; } catch (err) {}
+    }
+  }, true);
+  document.addEventListener('visibilitychange', muteAll);
+  setInterval(muteAll, 800);
+})();"##;
+
 enum UserEvent {
     Navigate(String),
     Home,
@@ -40,6 +66,9 @@ enum UserEvent {
     CheckUpdate,
     UpdateReady(update::CheckResult),
     IconsUpdated(BTreeMap<String, String>),
+    OpenSettings,
+    SetStartup(String),
+    SetPreload(bool),
 }
 
 fn profile_dir() -> PathBuf {
@@ -56,18 +85,210 @@ fn settings_path() -> PathBuf {
     base.join("VideoBox").join("settings.txt")
 }
 
-fn load_immersive() -> bool {
-    fs::read_to_string(settings_path())
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+fn last_site_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("VideoBox").join("last-site.txt")
 }
 
-fn save_immersive(value: bool) {
+fn last_url_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("VideoBox").join("last-url.txt")
+}
+
+const SITE_HOSTS: [&str; 5] = [
+    "v.qq.com",
+    "iqiyi.com",
+    "youku.com",
+    "bilibili.com",
+    "mgtv.com",
+];
+
+fn url_host(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_known_site(url: &str) -> bool {
+    let host = url_host(url);
+    SITE_HOSTS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// 只记站点本身（scheme + host + /），不记具体视频页
+fn site_origin(url: &str) -> Option<String> {
+    if url.len() > 2048 {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if !is_known_site(url) {
+        return None;
+    }
+    Some(format!("{scheme}://{}/", url_host(url)))
+}
+
+fn load_last_site() -> Option<String> {
+    let s = fs::read_to_string(last_site_path()).ok()?;
+    let s = s.trim();
+    // 兼容旧格式：如果是具体页面，取站点根
+    site_origin(s)
+}
+
+fn save_last_site(url: &str) {
+    let Some(origin) = site_origin(url) else { return };
+    let path = last_site_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, origin);
+}
+
+fn load_last_url() -> Option<String> {
+    let s = fs::read_to_string(last_url_path()).ok()?;
+    let s = s.trim();
+    if s.len() > 2048 || !(s.starts_with("https://") || s.starts_with("http://")) {
+        return None;
+    }
+    if is_known_site(s) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn save_last_url(url: &str) {
+    if url.len() > 2048 || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    if !is_known_site(url) {
+        return;
+    }
+    let path = last_url_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, url);
+}
+
+/// 只有当导航目标是站点首页（scheme://host/）时才复用预载页，
+/// 深层页面（视频/列表）必须正常加载，不能被替换成首页。
+fn is_site_home(url: &str, site: &str) -> bool {
+    let ha = url_host(url);
+    if ha.is_empty() || ha != url_host(site) {
+        return false;
+    }
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let path = match rest.find('/') {
+        Some(i) => &rest[i..],
+        None => "",
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path.is_empty() || path == "/"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupMode {
+    Home,
+    LastSite,
+    LastVideo,
+}
+
+impl StartupMode {
+    fn as_key(self) -> &'static str {
+        match self {
+            StartupMode::Home => "home",
+            StartupMode::LastSite => "site",
+            StartupMode::LastVideo => "video",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "home" => Some(StartupMode::Home),
+            "site" => Some(StartupMode::LastSite),
+            "video" => Some(StartupMode::LastVideo),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Settings {
+    immersive: bool,
+    startup: StartupMode,
+    preload_last: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            immersive: false,
+            startup: StartupMode::Home,
+            preload_last: true,
+        }
+    }
+}
+
+fn load_settings() -> Settings {
+    let mut s = Settings::default();
+    let Ok(text) = fs::read_to_string(settings_path()) else {
+        return s;
+    };
+    let trimmed = text.trim();
+    // 兼容旧格式：文件里只有一个 0/1，表示全屏偏好
+    if trimmed == "0" || trimmed == "1" {
+        s.immersive = trimmed == "1";
+        return s;
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "immersive" => s.immersive = v == "1" || v == "true",
+            "startup" => {
+                if let Some(m) = StartupMode::parse(v) {
+                    s.startup = m;
+                }
+            }
+            "preload_last" => s.preload_last = v == "1" || v == "true",
+            _ => {}
+        }
+    }
+    s
+}
+
+fn save_settings(s: &Settings) {
     let path = settings_path();
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = fs::write(path, if value { "1" } else { "0" });
+    let text = format!(
+        "; VideoBox 设置\nimmersive={}\nstartup={}\npreload_last={}\n",
+        s.immersive as u8,
+        s.startup.as_key(),
+        s.preload_last as u8
+    );
+    let _ = fs::write(path, text);
 }
 
 fn launcher_html(icons: &BTreeMap<String, String>) -> String {
@@ -93,6 +314,9 @@ fn short_title(url: &str, page_title: &str) -> String {
     }
     if url.contains("bilibili.com") {
         return "哔哩哔哩".to_string();
+    }
+    if url.contains("mgtv.com") {
+        return "芒果TV".to_string();
     }
     page_title.chars().take(60).collect()
 }
@@ -421,12 +645,20 @@ fn install_blocker(webview: &WebView) {
 }
 
 #[cfg(windows)]
-fn install_fullscreen_handler(webview: &WebView, proxy: EventLoopProxy<UserEvent>) {
+fn install_fullscreen_handler(
+    webview: &WebView,
+    proxy: EventLoopProxy<UserEvent>,
+    active: Arc<AtomicU8>,
+    id: u8,
+) {
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
 
     let core = webview.webview();
     let mut token = Default::default();
     let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+        if active.load(Ordering::SeqCst) != id {
+            return Ok(());
+        }
         unsafe {
             let Some(sender) = sender else { return Ok(()) };
             let mut fs = windows::core::BOOL::default();
@@ -532,8 +764,8 @@ const BAR_HTML: &str = r##"<!doctype html>
   });
   document.addEventListener('keydown', function (e) {
     if (!e.altKey) return;
-    var sites = ['https://v.qq.com','https://www.iqiyi.com','https://www.youku.com','https://www.bilibili.com'];
-    if (e.key >= '1' && e.key <= '4') { vbIpc('nav:' + sites[+e.key - 1]); e.preventDefault(); }
+    var sites = ['https://v.qq.com','https://www.iqiyi.com','https://www.youku.com','https://www.bilibili.com','https://www.mgtv.com'];
+    if (e.key >= '1' && e.key <= '5') { vbIpc('nav:' + sites[+e.key - 1]); e.preventDefault(); }
     if (e.key === 'h' || e.key === 'H') { vbIpc('home'); e.preventDefault(); }
   });
 </script>
@@ -545,6 +777,11 @@ const LAUNCHER_HTML: &str = r##"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>VideoBox</title>
+<link rel="preconnect" href="https://v.qq.com">
+<link rel="preconnect" href="https://www.iqiyi.com">
+<link rel="preconnect" href="https://www.youku.com">
+<link rel="preconnect" href="https://www.bilibili.com">
+<link rel="preconnect" href="https://www.mgtv.com">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -554,7 +791,7 @@ const LAUNCHER_HTML: &str = r##"<!doctype html>
   .wrap { width: min(860px, 92vw); }
   h1 { font-size: 22px; font-weight: 600; letter-spacing:.5px; margin: 0 0 6px; }
   p.sub { margin:0 0 26px; color:#8b96a8; font-size:13px; }
-  .grid { display:grid; grid-template-columns: repeat(2, 1fr); gap:16px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px; }
   .card { display:flex; align-items:center; gap:14px; padding:22px; border-radius:16px;
           background:#151b26; border:1px solid #232c3d; cursor:pointer;
           transition: transform .12s ease, border-color .12s ease, background .12s ease; }
@@ -588,15 +825,135 @@ const LAUNCHER_HTML: &str = r##"<!doctype html>
       <div class="logo" style="background:#fb7299">B站</div>
       <div><div class="name">哔哩哔哩</div><div class="hint">bilibili.com</div></div>
     </div>
+    <div class="card" data-site="mgtv" onclick="go('https://www.mgtv.com')">
+      <div class="logo" style="background:#ff6a00">芒果</div>
+      <div><div class="name">芒果TV</div><div class="hint">mgtv.com</div></div>
+    </div>
   </div>
-  <div class="kbd">键盘：<b>Alt+1..4</b> 切站 · <b>Alt+H</b> 回首页 · <b>Alt+←/→</b> 前进后退</div>
+  <div class="kbd">键盘：<b>Alt+1..5</b> 切站 · <b>Alt+H</b> 回首页 · <b>Alt+←/→</b> 前进后退
+    <a href="#" id="settings" style="color:#4b566b;text-decoration:none;margin-left:16px">设置</a></div>
 </div>
 <script>
 window.__vbIcons = __VB_ICON_MAP__;
 function go(u) { if (window.ipc) window.ipc.postMessage('nav:' + u); }
+var settingsLink = document.getElementById('settings');
+if (settingsLink) settingsLink.addEventListener('click', function (e) {
+  e.preventDefault();
+  if (window.ipc) window.ipc.postMessage('settings:open');
+});
 </script>
 </body>
 </html>"##;
+
+const SETTINGS_HTML: &str = r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>设置</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh;
+    background: radial-gradient(1200px 600px at 50% -10%, #1b2436, #0b0e14 60%);
+    font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; color:#e8ecf3; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 54px 24px 64px; }
+  h1 { font-size:22px; font-weight:600; margin:0 0 6px; }
+  .sub { color:#8b96a8; font-size:13px; margin:0 0 22px; }
+  .group { background:#151b26; border:1px solid #232c3d; border-radius:16px; padding:8px; }
+  .opt { display:flex; align-items:flex-start; gap:12px; padding:14px 16px;
+    border-radius:12px; cursor:pointer; }
+  .opt:hover { background:#1a2231; }
+  .opt input { margin:3px 0 0; width:16px; height:16px; accent-color:#22d3ee; flex:none; }
+  .name { font-size:15px; font-weight:600; }
+  .desc { font-size:12px; color:#8b96a8; margin-top:3px; line-height:1.5; }
+  .subopt { display:flex; align-items:center; gap:10px; margin:0 16px 14px 45px;
+    padding:8px 10px; border-radius:9px; font-size:13px; color:#c9d3e3; cursor:pointer; }
+  .subopt:hover { background:rgba(255,255,255,.04); }
+  .subopt.disabled { opacity:.45; cursor:default; }
+  .subopt input { width:15px; height:15px; accent-color:#22d3ee; flex:none; }
+  .foot { margin-top:22px; display:flex; justify-content:space-between;
+    color:#66718a; font-size:12px; }
+  a { color:#22d3ee; text-decoration:none; cursor:pointer; }
+  .toast { position:fixed; right:26px; bottom:26px; background:#22d3ee; color:#062026;
+    font-weight:600; font-size:13px; padding:8px 14px; border-radius:10px;
+    opacity:0; transform:translateY(6px); transition:opacity .18s, transform .18s; }
+  .toast.show { opacity:1; transform:translateY(0); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>设置</h1>
+  <p class="sub">启动行为 · 修改后下次启动生效</p>
+  <div class="group">
+    <label class="opt">
+      <input type="radio" name="startup" value="home">
+      <div><div class="name">展示首页</div><div class="desc">启动后停在本地启动页，自己选站点</div></div>
+    </label>
+    <label class="subopt" id="preloadRow">
+      <input type="checkbox" id="preload">
+      <span>预载最后访问的网站（再次点同一站点可秒开）</span>
+    </label>
+    <label class="opt">
+      <input type="radio" name="startup" value="site">
+      <div><div class="name">打开最后访问的网站</div><div class="desc">直接进入上次站点的首页</div></div>
+    </label>
+    <label class="opt">
+      <input type="radio" name="startup" value="video">
+      <div><div class="name">打开最后访问的视频页面</div><div class="desc">直接回到上次的具体页面（登录状态和播放进度由站点恢复）</div></div>
+    </label>
+  </div>
+  <div class="foot"><span>VideoBox <span id="ver"></span></span><a id="home">返回首页</a></div>
+  <div class="toast" id="toast">已保存</div>
+</div>
+<script>
+  var cfg = __VB_SETTINGS_JSON__;
+  function $(id) { return document.getElementById(id); }
+  $('ver').textContent = 'v' + cfg.version;
+  var toastTimer = null;
+  function toast() {
+    var t = $('toast');
+    t.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.remove('show'); }, 900);
+  }
+  function sync() {
+    var sel = document.querySelector('input[name=startup]:checked');
+    var isHome = !!(sel && sel.value === 'home');
+    $('preloadRow').classList.toggle('disabled', !isHome);
+    $('preload').disabled = !isHome;
+  }
+  function send(msg) { try { window.ipc.postMessage(msg); } catch (e) {} }
+  var radios = document.querySelectorAll('input[name=startup]');
+  for (var i = 0; i < radios.length; i++) {
+    radios[i].checked = radios[i].value === cfg.startup;
+    radios[i].addEventListener('change', function () {
+      if (!this.checked) return;
+      send('settings:startup:' + this.value);
+      toast();
+      sync();
+    });
+  }
+  $('preload').checked = !!cfg.preload;
+  $('preload').addEventListener('change', function () {
+    send('settings:preload:' + (this.checked ? 1 : 0));
+    toast();
+  });
+  $('home').addEventListener('click', function () { send('home'); });
+  sync();
+</script>
+</body>
+</html>"##;
+
+fn settings_html(settings: &Settings) -> String {
+    let json = format!(
+        "{{\"startup\":\"{}\",\"preload\":{},\"version\":\"{}\"}}",
+        settings.startup.as_key(),
+        settings.preload_last,
+        update::VERSION
+    );
+    SETTINGS_HTML.replace("__VB_SETTINGS_JSON__", &json)
+}
 
 const INIT_SCRIPT: &str = r##"(function () {
   if (window.top !== window) return;
@@ -609,19 +966,7 @@ const INIT_SCRIPT: &str = r##"(function () {
     '*::-webkit-scrollbar{width:0!important;height:0!important}' +
     '#__vbDrawerRoot .__vbItem:hover{background:rgba(255,255,255,.08)!important}';
 
-  if (host.indexOf('bilibili.com') >= 0) {
-    css += '.bpx-player-dm-wrap{display:none!important}';
-    try {
-      var prof = JSON.parse(localStorage.getItem('bpx_player_profile') || '{}');
-      prof.dmSetting = prof.dmSetting || {};
-      if (prof.dmSetting.dmSwitch !== false) {
-        prof.dmSetting.dmSwitch = false;
-        prof.dmSetting.dmSwitchState = 2;
-        prof.dmSetting.status = false;
-        localStorage.setItem('bpx_player_profile', JSON.stringify(prof));
-      }
-    } catch (e) {}
-  }
+  // 弹幕开关完全交给站点自己记忆（localStorage / 账号设置），这里不改写、不自动点击。
 
   function injectCss() {
     if (document.getElementById('__vbStyle')) return;
@@ -654,8 +999,10 @@ const INIT_SCRIPT: &str = r##"(function () {
         ['爱奇艺', 'https://www.iqiyi.com', '#00be06', '奇', 'iqiyi.com', 'iqiyi'],
         ['优酷', 'https://www.youku.com', '#1f8fff', '优', 'youku.com', 'youku'],
         ['哔哩哔哩', 'https://www.bilibili.com', '#fb7299', 'B', 'bilibili.com', 'bilibili'],
+        ['芒果TV', 'https://www.mgtv.com', '#ff6a00', '芒', 'mgtv.com', 'mgtv'],
         ['首页', 'home', '#2b3345', '⌂', '', ''],
-        ['检查更新', 'update:check', '#2b3345', '⟳', '', '']
+        ['检查更新', 'update:check', '#2b3345', '⟳', '', ''],
+        ['设置', 'settings:open', '#2b3345', '⚙', '', '']
       ];
       var html = '<div style="display:flex;align-items:center;justify-content:space-between;margin:4px 6px 14px">' +
         '<span style="font-size:12px;color:#7d889b;letter-spacing:.5px">切换站点</span>' +
@@ -677,6 +1024,7 @@ const INIT_SCRIPT: &str = r##"(function () {
           var u = this.getAttribute('data-url');
           if (u === 'home') { try { window.ipc.postMessage('home'); } catch (e) {} }
           else if (u === 'update:check') { try { window.ipc.postMessage('update:check'); } catch (e) {} }
+          else if (u === 'settings:open') { try { window.ipc.postMessage('settings:open'); } catch (e) {} }
           else { try { window.ipc.postMessage('nav:' + u); } catch (e) {} }
           setDrawer(false);
         });
@@ -756,26 +1104,40 @@ const INIT_SCRIPT: &str = r##"(function () {
     if (e.clientY <= 2) { try { window.ipc.postMessage('bar:show'); } catch (err) {} }
   }, true);
 
-  var clicked = [];
-  var tries = 0;
-  var dmTimer = setInterval(function () {
-    var els = document.querySelectorAll('[title="关闭弹幕"],[aria-label="关闭弹幕"]');
-    for (var i = 0; i < els.length; i++) {
-      if (clicked.indexOf(els[i]) >= 0) continue;
-      clicked.push(els[i]);
-      try { els[i].click(); } catch (e) {}
-    }
-    if (++tries >= 40) clearInterval(dmTimer);
-  }, 1000);
+  // 鼠标移到站点入口时预连接（TCP+TLS 提前完成），点击时首字节更快
+  var SITE_ORIGINS = {
+    qq: 'https://v.qq.com',
+    iqiyi: 'https://www.iqiyi.com',
+    youku: 'https://www.youku.com',
+    bilibili: 'https://www.bilibili.com',
+    mgtv: 'https://www.mgtv.com'
+  };
+  var preconnected = {};
+  function preconnectSite(key) {
+    var origin = SITE_ORIGINS[key];
+    if (!origin || preconnected[key]) return;
+    preconnected[key] = true;
+    try {
+      var l = document.createElement('link');
+      l.rel = 'preconnect';
+      l.href = origin;
+      document.head.appendChild(l);
+    } catch (e) {}
+  }
+  document.addEventListener('mouseover', function (e) {
+    var t = e.target;
+    var el = t && t.closest ? t.closest('.card[data-site],.__vbItem[data-icon]') : null;
+    if (el) preconnectSite(el.getAttribute('data-site') || el.getAttribute('data-icon'));
+  }, true);
 
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && drawerOpen) { setDrawer(false); e.preventDefault(); e.stopPropagation(); return; }
     if (!e.altKey || e.ctrlKey || e.shiftKey) return;
-    var sites = ['https://v.qq.com', 'https://www.iqiyi.com', 'https://www.youku.com', 'https://www.bilibili.com'];
+    var sites = ['https://v.qq.com', 'https://www.iqiyi.com', 'https://www.youku.com', 'https://www.bilibili.com', 'https://www.mgtv.com'];
     if (e.key === 'h' || e.key === 'H') {
       try { window.ipc.postMessage('home'); } catch (err) {}
       e.preventDefault(); e.stopPropagation();
-    } else if (e.key >= '1' && e.key <= '4') {
+    } else if (e.key >= '1' && e.key <= '5') {
       try { window.ipc.postMessage('nav:' + sites[parseInt(e.key, 10) - 1]); } catch (err) {}
       e.preventDefault(); e.stopPropagation();
     } else if (e.key === 'ArrowLeft') {
@@ -817,7 +1179,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut browser_args = String::from(
         "--autoplay-policy=no-user-gesture-required \
-         --disable-features=CalculateNativeWinOcclusion",
+         --disable-features=CalculateNativeWinOcclusion \
+         --disk-cache-size=536870912",
     );
     if let Ok(port) = std::env::var("VIDEOBOX_CDP_PORT") {
         browser_args.push_str(&format!(
@@ -845,29 +1208,69 @@ fn main() -> anyhow::Result<()> {
         .replace("__VB_VERSION__", update::VERSION)
         .replace("__VB_ICON_MAP__", &icons::json(&icons));
 
-    let content = WebViewBuilder::new_with_web_context(&mut context)
-        .with_html(launcher_html(&icons))
+    let active = Arc::new(AtomicU8::new(WEBVIEW_MAIN));
+
+    let mut settings = load_settings();
+    let last_site = load_last_site();
+    let last_url = load_last_url();
+    let start_target = match settings.startup {
+        StartupMode::Home => None,
+        StartupMode::LastSite => last_site.clone(),
+        StartupMode::LastVideo => last_url.clone().or_else(|| last_site.clone()),
+    };
+    let content_builder = WebViewBuilder::new_with_web_context(&mut context);
+    let content_builder = match start_target.as_deref() {
+        Some(url) => content_builder.with_url(url),
+        None => content_builder.with_html(launcher_html(&icons)),
+    };
+
+    let mut content = content_builder
         .with_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT))
         .with_initialization_script(init_script.clone())
         .with_focused(true)
-        .with_document_title_changed_handler(move |title| {
-            let _ = title_proxy.send_event(UserEvent::Title(title));
-        })
-        .with_ipc_handler(move |req| {
-            let msg = req.body().trim().to_string();
-            if let Some(url) = msg.strip_prefix("nav:") {
-                let _ = content_proxy.send_event(UserEvent::Navigate(url.to_string()));
-            } else if msg == "home" {
-                let _ = content_proxy.send_event(UserEvent::Home);
-            } else if msg == "bar:show" {
-                let _ = content_proxy.send_event(UserEvent::BarShow);
-            } else if msg == "update:check" {
-                let _ = content_proxy.send_event(UserEvent::CheckUpdate);
+        .with_document_title_changed_handler({
+            let active = active.clone();
+            let title_proxy = title_proxy.clone();
+            move |title| {
+                if active.load(Ordering::SeqCst) == WEBVIEW_MAIN {
+                    let _ = title_proxy.send_event(UserEvent::Title(title));
+                }
             }
         })
-        .with_new_window_req_handler(move |url, _features| {
-            let _ = nav_proxy.send_event(UserEvent::Navigate(url));
-            NewWindowResponse::Deny
+        .with_ipc_handler({
+            let active = active.clone();
+            let content_proxy = content_proxy.clone();
+            move |req| {
+                if active.load(Ordering::SeqCst) != WEBVIEW_MAIN {
+                    return;
+                }
+                let msg = req.body().trim().to_string();
+                if let Some(url) = msg.strip_prefix("nav:") {
+                    let _ = content_proxy.send_event(UserEvent::Navigate(url.to_string()));
+                } else if msg == "home" {
+                    let _ = content_proxy.send_event(UserEvent::Home);
+                } else if msg == "bar:show" {
+                    let _ = content_proxy.send_event(UserEvent::BarShow);
+                } else if msg == "update:check" {
+                    let _ = content_proxy.send_event(UserEvent::CheckUpdate);
+                } else if msg == "settings:open" {
+                    let _ = content_proxy.send_event(UserEvent::OpenSettings);
+                } else if let Some(v) = msg.strip_prefix("settings:startup:") {
+                    let _ = content_proxy.send_event(UserEvent::SetStartup(v.to_string()));
+                } else if let Some(v) = msg.strip_prefix("settings:preload:") {
+                    let _ = content_proxy.send_event(UserEvent::SetPreload(v == "1"));
+                }
+            }
+        })
+        .with_new_window_req_handler({
+            let active = active.clone();
+            let nav_proxy = nav_proxy.clone();
+            move |url, _features| {
+                if active.load(Ordering::SeqCst) == WEBVIEW_MAIN {
+                    let _ = nav_proxy.send_event(UserEvent::Navigate(url));
+                }
+                NewWindowResponse::Deny
+            }
         })
         .with_additional_browser_args(browser_args.clone())
         .build_as_child(&window)?;
@@ -897,15 +1300,91 @@ fn main() -> anyhow::Result<()> {
                 let _ = bar_proxy.send_event(UserEvent::Navigate(url.to_string()));
             }
         })
-        .with_additional_browser_args(browser_args)
+        .with_additional_browser_args(browser_args.clone())
         .build_as_child(&window)?;
+
+    // 首页模式 + 开启预载时，后台预载上次访问的站点（不可见），用户再点同一站点时直接切换过去
+    let preload_site = if settings.startup == StartupMode::Home && settings.preload_last {
+        last_site.clone()
+    } else {
+        None
+    };
+    let mut preload: Option<WebView> = None;
+    if let Some(site) = preload_site.as_ref() {
+        *PRELOAD_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        let preload_init = format!("{}\n{}", init_script, PRELOAD_MUTE_JS);
+        let preload_view = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(site.clone())
+            .with_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT))
+            .with_visible(false)
+            .with_initialization_script(preload_init)
+            .with_focused(false)
+            .with_document_title_changed_handler({
+                let active = active.clone();
+                let title_proxy = title_proxy.clone();
+                move |title| {
+                    if active.load(Ordering::SeqCst) == WEBVIEW_PRELOAD {
+                        let _ = title_proxy.send_event(UserEvent::Title(title));
+                    } else {
+                        *PRELOAD_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = title;
+                    }
+                }
+            })
+            .with_ipc_handler({
+                let active = active.clone();
+                let content_proxy = content_proxy.clone();
+                move |req| {
+                    if active.load(Ordering::SeqCst) != WEBVIEW_PRELOAD {
+                        return;
+                    }
+                    let msg = req.body().trim().to_string();
+                    if let Some(url) = msg.strip_prefix("nav:") {
+                        let _ = content_proxy.send_event(UserEvent::Navigate(url.to_string()));
+                    } else if msg == "home" {
+                        let _ = content_proxy.send_event(UserEvent::Home);
+                    } else if msg == "bar:show" {
+                        let _ = content_proxy.send_event(UserEvent::BarShow);
+                    } else if msg == "update:check" {
+                        let _ = content_proxy.send_event(UserEvent::CheckUpdate);
+                    } else if msg == "settings:open" {
+                        let _ = content_proxy.send_event(UserEvent::OpenSettings);
+                    } else if let Some(v) = msg.strip_prefix("settings:startup:") {
+                        let _ = content_proxy.send_event(UserEvent::SetStartup(v.to_string()));
+                    } else if let Some(v) = msg.strip_prefix("settings:preload:") {
+                        let _ = content_proxy.send_event(UserEvent::SetPreload(v == "1"));
+                    }
+                }
+            })
+            .with_new_window_req_handler({
+                let active = active.clone();
+                let nav_proxy = nav_proxy.clone();
+                move |url, _features| {
+                    if active.load(Ordering::SeqCst) == WEBVIEW_PRELOAD {
+                        let _ = nav_proxy.send_event(UserEvent::Navigate(url));
+                    }
+                    NewWindowResponse::Deny
+                }
+            })
+            .with_additional_browser_args(browser_args.clone())
+            .build_as_child(&window)?;
+        #[cfg(windows)]
+        install_blocker(&preload_view);
+        #[cfg(windows)]
+        install_fullscreen_handler(
+            &preload_view,
+            fs_proxy.clone(),
+            active.clone(),
+            WEBVIEW_PRELOAD,
+        );
+        preload = Some(preload_view);
+    }
 
     #[cfg(windows)]
     install_blocker(&content);
     #[cfg(windows)]
-    install_fullscreen_handler(&content, fs_proxy);
+    install_fullscreen_handler(&content, fs_proxy, active.clone(), WEBVIEW_MAIN);
 
-    let mut immersive_pref = load_immersive();
+    let mut immersive_pref = settings.immersive;
     let mut site_fs = false;
     let mut bar_shown = !immersive_pref;
 
@@ -930,7 +1409,12 @@ fn main() -> anyhow::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                let url = content.url().unwrap_or_default();
+                save_last_site(&url);
+                save_last_url(&url);
+                *control_flow = ControlFlow::Exit;
+            }
             Event::WindowEvent {
                 event: WindowEvent::Focused(focused),
                 ..
@@ -968,8 +1452,40 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(event) => match event {
                 UserEvent::Navigate(url) => {
-                    let _ = content.load_url(&url);
-                    let _ = content.focus();
+                    save_last_site(&url);
+                    save_last_url(&url);
+                    let hit_preload = preload.is_some()
+                        && preload_site
+                            .as_deref()
+                            .map(|s| is_site_home(&url, s))
+                            .unwrap_or(false);
+                    if hit_preload {
+                        if let Some(p) = preload.take() {
+                            let _ = p.set_visible(true);
+                            let old = std::mem::replace(&mut content, p);
+                            active.store(WEBVIEW_PRELOAD, Ordering::SeqCst);
+                            let _ = old.set_visible(false);
+                            drop(old);
+                            update_bounds(
+                                &window,
+                                &content,
+                                &bar,
+                                immersive_pref || site_fs,
+                                bar_shown,
+                            );
+                            let _ = content.focus();
+                            let stored = PRELOAD_TITLE
+                                .lock()
+                                .map(|s| s.clone())
+                                .unwrap_or_default();
+                            let _ = title_proxy.send_event(UserEvent::Title(stored));
+                        }
+                    } else {
+                        // 选择的不是预载站点：释放后台页面，正常加载
+                        preload = None;
+                        let _ = content.load_url(&url);
+                        let _ = content.focus();
+                    }
                 }
                 UserEvent::Home => {
                     let _ = content.load_html(&launcher_html(&icons));
@@ -991,7 +1507,8 @@ fn main() -> anyhow::Result<()> {
                         "document.fullscreenElement&&document.exitFullscreen()",
                     );
                     immersive_pref = !immersive_pref;
-                    save_immersive(immersive_pref);
+                    settings.immersive = immersive_pref;
+                    save_settings(&settings);
                     apply_mode(
                         &window,
                         &content,
@@ -1008,6 +1525,9 @@ fn main() -> anyhow::Result<()> {
                     window.set_minimized(true);
                 }
                 UserEvent::BarClose => {
+                    let url = content.url().unwrap_or_default();
+                    save_last_site(&url);
+                    save_last_url(&url);
                     *control_flow = ControlFlow::Exit;
                 }
                 UserEvent::ToggleMaximize => {
@@ -1017,7 +1537,8 @@ fn main() -> anyhow::Result<()> {
                             "document.fullscreenElement&&document.exitFullscreen()",
                         );
                         immersive_pref = false;
-                        save_immersive(false);
+                        settings.immersive = false;
+                        save_settings(&settings);
                         apply_mode(&window, &content, &bar, false, &mut bar_shown);
                     } else if window.is_maximized() {
                         let (x, y, w, h) = restore_rect(&window);
@@ -1089,6 +1610,8 @@ fn main() -> anyhow::Result<()> {
                 }
                 UserEvent::Title(title) => {
                     let url = content.url().unwrap_or_default();
+                    save_last_site(&url);
+                    save_last_url(&url);
                     let short = short_title(&url, &title);
                     let _ = bar.evaluate_script(&format!(
                         "window.__vbSetTitle&&window.__vbSetTitle({:?})",
@@ -1116,6 +1639,20 @@ fn main() -> anyhow::Result<()> {
                 UserEvent::IconsUpdated(map) => {
                     icons = map;
                     push_icons(&content, &icons);
+                }
+                UserEvent::OpenSettings => {
+                    let _ = content.load_html(&settings_html(&settings));
+                    let _ = content.focus();
+                }
+                UserEvent::SetStartup(v) => {
+                    if let Some(mode) = StartupMode::parse(&v) {
+                        settings.startup = mode;
+                        save_settings(&settings);
+                    }
+                }
+                UserEvent::SetPreload(on) => {
+                    settings.preload_last = on;
+                    save_settings(&settings);
                 }
             },
             _ => {}
