@@ -15,12 +15,16 @@
 
 ### 站点与首页
 - 本地启动页：腾讯视频、爱奇艺、优酷、哔哩哔哩四个大卡片
+- 入口图标直接抓取各站点自己的 favicon / touch icon，缓存到本地，启动时后台异步刷新；取不到时回退为文字色块
 - 专用持久 profile，扫码登录一次后长期保持（cookie/localStorage 都在本地 profile）
 - Alt+1..4 直接切站，Alt+H 回首页
 
 ### 自绘标题栏（40px）
 - 左侧：**菜单按钮 → 渐变播放 logo → 当前站点短名**
-- 右侧：**全屏 → 最小化 → 最大化/还原 → 关闭**
+- 右侧：**全屏（自绘）→ 最小化 → 最大化/还原 → 关闭**
+- 最小化/最大化/关闭贴近系统原生：46px 宽、直角贴边、Segoe Fluent Icons 图标（Win10 回退 Segoe MDL2 Assets），
+  悬停/按下高亮、关闭按钮悬停变红、窗口失焦时图标变灰
+- 最大化会保留当前屏幕和还原矩形，副屏上最大化不会跳回主屏
 - 窗口和任务栏图标与桌面快捷方式同款（exe 内嵌图标 + `WM_SETICON`）
 - 标题栏空白处/logo/站点名可拖动窗口；双击空白处切换最大化/还原
 - 最大化状态下拖动标题栏会先还原再继续跟随鼠标
@@ -279,6 +283,7 @@ ISCC.exe installer\videobox.iss
 | `%LOCALAPPDATA%\VideoBox\profile` | WebView2 用户数据：登录 cookie、localStorage、缓存 |
 | `%LOCALAPPDATA%\VideoBox\settings.txt` | 全屏偏好：`1` 全屏 / `0` 正常 |
 | `%LOCALAPPDATA%\VideoBox\update-skip.txt` | 用户选择跳过的版本号 |
+| `%LOCALAPPDATA%\VideoBox\icons` | 四个站点的入口图标缓存（`<key>.bin`） |
 | `%TEMP%\VideoBox\update` | 下载的安装包、更新助手副本和 `update.log` |
 
 - **备份登录**：关闭程序后复制整个 `profile` 目录即可（cookie 用 Windows DPAPI 加密，只在本机/本用户可解密）
@@ -292,6 +297,7 @@ ISCC.exe installer\videobox.iss
 ```text
 videobox/
 ├─ src/main.rs        # 窗口、两个 WebView、注入脚本、Win32
+├─ src/icons.rs       # 站点图标抓取与缓存（WinHTTP + 本地缓存 + data URI）
 ├─ src/update.rs      # 自动更新（GitHub Releases + WinHTTP + SHA-256）
 ├─ assets/
 │  ├─ VideoBox.ico    # 多尺寸图标（构建时嵌入 exe）

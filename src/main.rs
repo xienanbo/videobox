@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ use wry::{
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 
+mod icons;
 mod update;
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -37,6 +39,7 @@ enum UserEvent {
     DragWindow,
     CheckUpdate,
     UpdateReady(update::CheckResult),
+    IconsUpdated(BTreeMap<String, String>),
 }
 
 fn profile_dir() -> PathBuf {
@@ -65,6 +68,14 @@ fn save_immersive(value: bool) {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::write(path, if value { "1" } else { "0" });
+}
+
+fn launcher_html(icons: &BTreeMap<String, String>) -> String {
+    LAUNCHER_HTML.replace("__VB_ICON_MAP__", &icons::json(icons))
+}
+
+fn push_icons(webview: &WebView, icons: &BTreeMap<String, String>) {
+    let _ = webview.evaluate_script(&icons::apply_script(icons));
 }
 
 fn short_title(url: &str, page_title: &str) -> String {
@@ -141,11 +152,17 @@ fn restore_rect(window: &Window) -> (i32, i32, i32, i32) {
 fn set_window_placement(window: &Window, maximized: bool, rect: Option<(i32, i32, i32, i32)>) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
+        GetWindowPlacement, SetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
     };
 
+    let hwnd = HWND(window.hwnd() as _);
     let mut placement = WINDOWPLACEMENT::default();
     placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    // 保留窗口当前的还原矩形：SetWindowPlacement 靠 rcNormalPosition 决定最大化在哪块屏幕，
+    // 若留 (0,0,0,0)，副屏窗口最大化时会跳回主屏。
+    unsafe {
+        let _ = GetWindowPlacement(hwnd, &mut placement);
+    }
     placement.showCmd = if maximized {
         SW_SHOWMAXIMIZED.0 as u32
     } else {
@@ -161,7 +178,7 @@ fn set_window_placement(window: &Window, maximized: bool, rect: Option<(i32, i32
     }
 
     unsafe {
-        let _ = SetWindowPlacement(HWND(window.hwnd() as _), &placement);
+        let _ = SetWindowPlacement(hwnd, &placement);
     }
 }
 
@@ -444,6 +461,19 @@ const BAR_HTML: &str = r##"<!doctype html>
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .spacer { flex:1; }
   #fs.fs-on { color:#22d3ee; }
+  /* 窗口按钮：贴齐右上角、直角、46px 宽、Segoe Fluent 图标，尽量贴近系统原生标题栏 */
+  .caps { display:flex; align-self:stretch; flex:none; margin-right:-10px; }
+  .cap { width:46px; height:100%; margin:0; padding:0; border:0; border-radius:0;
+    background:transparent; color:#fff; flex:none; cursor:default;
+    font-family:"Segoe Fluent Icons","Segoe MDL2 Assets"; font-size:10px; line-height:1;
+    display:flex; align-items:center; justify-content:center;
+    -webkit-appearance:none; appearance:none; }
+  .cap:hover { background:rgba(255,255,255,.0605); }
+  .cap:active { background:rgba(255,255,255,.0419); }
+  .cap.close:hover { background:#c42b1c; }
+  .cap.close:active { background:#b22a1b; }
+  body.inactive .cap { color:#9aa0a8; }
+  body.inactive .title { color:#8b93a1; }
 </style></head><body>
 <div class="bar" id="bar">
   <button class="btn" id="menu" title="切换站点">&#9776;</button>
@@ -451,9 +481,11 @@ const BAR_HTML: &str = r##"<!doctype html>
   <div class="title" id="title">VideoBox</div>
   <div class="spacer"></div>
   <button class="btn" id="fs" title="全屏">&#9974;</button>
-  <button class="btn" id="min" title="最小化">&#8212;</button>
-  <button class="btn" id="max" title="最大化">&#9633;</button>
-  <button class="btn" id="close" title="关闭">&#10005;</button>
+  <div class="caps">
+    <button class="cap" id="min" title="最小化" aria-label="最小化">&#xE921;</button>
+    <button class="cap" id="max" title="最大化" aria-label="最大化">&#xE922;</button>
+    <button class="cap close" id="close" title="关闭" aria-label="关闭">&#xE8BB;</button>
+  </div>
 </div>
 <script>
   var vbIpc = function (m) { try { window.ipc.postMessage(m); } catch (e) {} };
@@ -484,8 +516,12 @@ const BAR_HTML: &str = r##"<!doctype html>
   };
   window.__vbSetMaximized = function (on) {
     var b = document.getElementById('max');
-    b.textContent = on ? '⧉' : '□';
+    b.textContent = on ? '\uE923' : '\uE922';
     b.title = on ? '还原' : '最大化';
+    b.setAttribute('aria-label', b.title);
+  };
+  window.__vbSetActive = function (on) {
+    document.body.classList.toggle('inactive', !on);
   };
   var hideTimer = null;
   document.body.addEventListener('mouseleave', function () {
@@ -536,19 +572,19 @@ const LAUNCHER_HTML: &str = r##"<!doctype html>
   <h1>VideoBox</h1>
   <p class="sub">选一个站点开始 · 登录状态会一直保留</p>
   <div class="grid">
-    <div class="card" onclick="go('https://v.qq.com')">
+    <div class="card" data-site="qq" onclick="go('https://v.qq.com')">
       <div class="logo" style="background:#00a870">腾讯</div>
       <div><div class="name">腾讯视频</div><div class="hint">v.qq.com</div></div>
     </div>
-    <div class="card" onclick="go('https://www.iqiyi.com')">
+    <div class="card" data-site="iqiyi" onclick="go('https://www.iqiyi.com')">
       <div class="logo" style="background:#00be06">爱奇艺</div>
       <div><div class="name">爱奇艺</div><div class="hint">iqiyi.com</div></div>
     </div>
-    <div class="card" onclick="go('https://www.youku.com')">
+    <div class="card" data-site="youku" onclick="go('https://www.youku.com')">
       <div class="logo" style="background:#1f8fff">优酷</div>
       <div><div class="name">优酷</div><div class="hint">youku.com</div></div>
     </div>
-    <div class="card" onclick="go('https://www.bilibili.com')">
+    <div class="card" data-site="bilibili" onclick="go('https://www.bilibili.com')">
       <div class="logo" style="background:#fb7299">B站</div>
       <div><div class="name">哔哩哔哩</div><div class="hint">bilibili.com</div></div>
     </div>
@@ -556,6 +592,7 @@ const LAUNCHER_HTML: &str = r##"<!doctype html>
   <div class="kbd">键盘：<b>Alt+1..4</b> 切站 · <b>Alt+H</b> 回首页 · <b>Alt+←/→</b> 前进后退</div>
 </div>
 <script>
+window.__vbIcons = __VB_ICON_MAP__;
 function go(u) { if (window.ipc) window.ipc.postMessage('nav:' + u); }
 </script>
 </body>
@@ -565,6 +602,7 @@ const INIT_SCRIPT: &str = r##"(function () {
   if (window.top !== window) return;
   if (window.__vbInjected) return;
   window.__vbInjected = true;
+  window.__vbIcons = window.__vbIcons || __VB_ICON_MAP__;
 
   var host = location.hostname || '';
   var css = 'html,body,*{scrollbar-width:none!important}' +
@@ -612,12 +650,12 @@ const INIT_SCRIPT: &str = r##"(function () {
       drawerPanel.style.cssText = 'position:absolute;left:0;top:' + barOverlay + 'px;bottom:0;width:248px;background:rgba(15,19,27,.97);border-right:1px solid rgba(255,255,255,.08);transform:translateX(-102%);transition:transform .2s ease;pointer-events:auto;box-sizing:border-box;padding:14px 12px;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;color:#e8ecf3;overflow:auto;';
 
       var sites = [
-        ['腾讯视频', 'https://v.qq.com', '#00a870', '腾', 'v.qq.com'],
-        ['爱奇艺', 'https://www.iqiyi.com', '#00be06', '奇', 'iqiyi.com'],
-        ['优酷', 'https://www.youku.com', '#1f8fff', '优', 'youku.com'],
-        ['哔哩哔哩', 'https://www.bilibili.com', '#fb7299', 'B', 'bilibili.com'],
-        ['首页', 'home', '#2b3345', '⌂', ''],
-        ['检查更新', 'update:check', '#2b3345', '⟳', '']
+        ['腾讯视频', 'https://v.qq.com', '#00a870', '腾', 'v.qq.com', 'qq'],
+        ['爱奇艺', 'https://www.iqiyi.com', '#00be06', '奇', 'iqiyi.com', 'iqiyi'],
+        ['优酷', 'https://www.youku.com', '#1f8fff', '优', 'youku.com', 'youku'],
+        ['哔哩哔哩', 'https://www.bilibili.com', '#fb7299', 'B', 'bilibili.com', 'bilibili'],
+        ['首页', 'home', '#2b3345', '⌂', '', ''],
+        ['检查更新', 'update:check', '#2b3345', '⟳', '', '']
       ];
       var html = '<div style="display:flex;align-items:center;justify-content:space-between;margin:4px 6px 14px">' +
         '<span style="font-size:12px;color:#7d889b;letter-spacing:.5px">切换站点</span>' +
@@ -626,9 +664,9 @@ const INIT_SCRIPT: &str = r##"(function () {
         var s = sites[i];
         var active = s[1] === 'home' ? (host === '')
           : (s[1] === 'update:check' ? false : (host.indexOf(s[4]) >= 0));
-        html += '<div class="__vbItem" data-url="' + s[1] + '" style="display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;margin-bottom:4px;' +
+        html += '<div class="__vbItem" data-url="' + s[1] + '" data-icon="' + s[5] + '" style="display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;margin-bottom:4px;' +
           (active ? 'background:rgba(255,255,255,.09);' : '') + '">' +
-          '<span style="width:26px;height:26px;border-radius:7px;background:' + s[2] + ';color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none">' + s[3] + '</span>' +
+          '<span class="__vbIcon" style="width:26px;height:26px;border-radius:7px;background:' + s[2] + ';color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none">' + s[3] + '</span>' +
           '<span style="font-size:13px">' + s[0] + '</span></div>';
       }
       html += '<div style="margin:18px 8px 4px;font-size:11px;color:#66718a">VideoBox v__VB_VERSION__</div>';
@@ -649,6 +687,7 @@ const INIT_SCRIPT: &str = r##"(function () {
       drawerRoot.appendChild(drawerBackdrop);
       drawerRoot.appendChild(drawerPanel);
       document.body.appendChild(drawerRoot);
+      applyIcons();
     } catch (e) {}
   }
 
@@ -668,7 +707,46 @@ const INIT_SCRIPT: &str = r##"(function () {
     if (drawerPanel) drawerPanel.style.top = barOverlay + 'px';
   };
 
-  function boot() { injectCss(); buildDrawer(); }
+  function makeIconImg(key) {
+    var src = null;
+    try { src = (window.__vbIcons && key) ? window.__vbIcons[key] : null; } catch (e) {}
+    if (!src) return null;
+    var img = document.createElement('img');
+    img.src = src;
+    img.alt = '';
+    img.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;';
+    return img;
+  }
+
+  function fillIcon(slot, key) {
+    if (!slot || !key) return;
+    var img = makeIconImg(key);
+    if (!img) return;
+    slot.style.background = 'transparent';
+    slot.style.overflow = 'hidden';
+    slot.textContent = '';
+    slot.appendChild(img);
+  }
+
+  function applyIcons() {
+    try {
+      var items = document.querySelectorAll('.__vbItem[data-icon]');
+      for (var i = 0; i < items.length; i++) {
+        fillIcon(items[i].querySelector('.__vbIcon'), items[i].getAttribute('data-icon'));
+      }
+      var cards = document.querySelectorAll('.card[data-site]');
+      for (var j = 0; j < cards.length; j++) {
+        fillIcon(cards[j].querySelector('.logo'), cards[j].getAttribute('data-site'));
+      }
+    } catch (e) {}
+  }
+
+  window.__vbSetIcons = function (map) {
+    window.__vbIcons = map || {};
+    applyIcons();
+  };
+
+  function boot() { injectCss(); buildDrawer(); applyIcons(); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
   boot();
   var retries = 0;
@@ -761,10 +839,16 @@ fn main() -> anyhow::Result<()> {
 
     let mut context = WebContext::new(Some(profile_dir()));
 
+    // 图标：先用本地缓存渲染，后台线程启动后异步刷新（有变化会回推界面）
+    let mut icons = icons::load_all();
+    let init_script = INIT_SCRIPT
+        .replace("__VB_VERSION__", update::VERSION)
+        .replace("__VB_ICON_MAP__", &icons::json(&icons));
+
     let content = WebViewBuilder::new_with_web_context(&mut context)
-        .with_html(LAUNCHER_HTML)
+        .with_html(launcher_html(&icons))
         .with_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT))
-        .with_initialization_script(INIT_SCRIPT.replace("__VB_VERSION__", update::VERSION))
+        .with_initialization_script(init_script.clone())
         .with_focused(true)
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(UserEvent::Title(title));
@@ -837,6 +921,7 @@ fn main() -> anyhow::Result<()> {
 
     update::cleanup_stale();
     update::start_startup_check(update_proxy.clone());
+    icons::refresh_async(update_proxy.clone());
 
     let mut low_mem = false;
     event_loop.run(move |event, _, control_flow| {
@@ -846,6 +931,16 @@ fn main() -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *control_flow = ControlFlow::Exit,
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                // 失焦时窗口按钮和标题变灰，贴近系统标题栏
+                let _ = bar.evaluate_script(&format!(
+                    "window.__vbSetActive&&window.__vbSetActive({})",
+                    focused
+                ));
+            }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
@@ -877,7 +972,7 @@ fn main() -> anyhow::Result<()> {
                     let _ = content.focus();
                 }
                 UserEvent::Home => {
-                    let _ = content.load_html(LAUNCHER_HTML);
+                    let _ = content.load_html(&launcher_html(&icons));
                     let _ = content.focus();
                 }
                 UserEvent::Fullscreen(on) => {
@@ -962,12 +1057,14 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 UserEvent::DrawerShow => {
+                    push_icons(&content, &icons);
                     let _ = content.evaluate_script(
                         "window.__vbDrawerShow&&window.__vbDrawerShow(true)",
                     );
                     let _ = content.focus();
                 }
                 UserEvent::DrawerToggle => {
+                    push_icons(&content, &icons);
                     let _ = content.evaluate_script(
                         "window.__vbDrawerToggle&&window.__vbDrawerToggle()",
                     );
@@ -1015,6 +1112,10 @@ fn main() -> anyhow::Result<()> {
                     if update::handle_result(res) {
                         *control_flow = ControlFlow::Exit;
                     }
+                }
+                UserEvent::IconsUpdated(map) => {
+                    icons = map;
+                    push_icons(&content, &icons);
                 }
             },
             _ => {}
