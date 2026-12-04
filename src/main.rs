@@ -17,6 +17,8 @@ use wry::{
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 
+mod update;
+
 const BAR_HEIGHT: f64 = 40.0;
 
 enum UserEvent {
@@ -33,6 +35,8 @@ enum UserEvent {
     Title(String),
     ToggleMaximize,
     DragWindow,
+    CheckUpdate,
+    UpdateReady(update::CheckResult),
 }
 
 fn profile_dir() -> PathBuf {
@@ -612,25 +616,29 @@ const INIT_SCRIPT: &str = r##"(function () {
         ['爱奇艺', 'https://www.iqiyi.com', '#00be06', '奇', 'iqiyi.com'],
         ['优酷', 'https://www.youku.com', '#1f8fff', '优', 'youku.com'],
         ['哔哩哔哩', 'https://www.bilibili.com', '#fb7299', 'B', 'bilibili.com'],
-        ['首页', 'home', '#2b3345', '⌂', '']
+        ['首页', 'home', '#2b3345', '⌂', ''],
+        ['检查更新', 'update:check', '#2b3345', '⟳', '']
       ];
       var html = '<div style="display:flex;align-items:center;justify-content:space-between;margin:4px 6px 14px">' +
         '<span style="font-size:12px;color:#7d889b;letter-spacing:.5px">切换站点</span>' +
         '<span id="__vbDrawerClose" style="width:24px;height:24px;line-height:24px;text-align:center;border-radius:6px;cursor:pointer;color:#8b96a8">✕</span></div>';
       for (var i = 0; i < sites.length; i++) {
         var s = sites[i];
-        var active = s[1] === 'home' ? (host === '') : (host.indexOf(s[4]) >= 0);
+        var active = s[1] === 'home' ? (host === '')
+          : (s[1] === 'update:check' ? false : (host.indexOf(s[4]) >= 0));
         html += '<div class="__vbItem" data-url="' + s[1] + '" style="display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;margin-bottom:4px;' +
           (active ? 'background:rgba(255,255,255,.09);' : '') + '">' +
           '<span style="width:26px;height:26px;border-radius:7px;background:' + s[2] + ';color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none">' + s[3] + '</span>' +
           '<span style="font-size:13px">' + s[0] + '</span></div>';
       }
+      html += '<div style="margin:18px 8px 4px;font-size:11px;color:#66718a">VideoBox v__VB_VERSION__</div>';
       drawerPanel.innerHTML = html;
       var items = drawerPanel.querySelectorAll('.__vbItem');
       for (var j = 0; j < items.length; j++) {
         items[j].addEventListener('click', function () {
           var u = this.getAttribute('data-url');
           if (u === 'home') { try { window.ipc.postMessage('home'); } catch (e) {} }
+          else if (u === 'update:check') { try { window.ipc.postMessage('update:check'); } catch (e) {} }
           else { try { window.ipc.postMessage('nav:' + u); } catch (e) {} }
           setDrawer(false);
         });
@@ -703,6 +711,18 @@ const INIT_SCRIPT: &str = r##"(function () {
 })();"##;
 
 fn main() -> anyhow::Result<()> {
+    // 更新相关的命令行模式：在创建界面、单实例互斥量之前处理
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--apply-update" {
+        update::helper_main(&args[2..]);
+    }
+    if args.len() >= 2 && args[1] == "--check-update" {
+        update::cli_check();
+    }
+    if args.len() >= 2 && args[1] == "--download-update" {
+        update::cli_download();
+    }
+
     #[cfg(windows)]
     ensure_single_instance();
 
@@ -732,6 +752,7 @@ fn main() -> anyhow::Result<()> {
     let title_proxy = event_loop.create_proxy();
     let bar_proxy = event_loop.create_proxy();
     let fs_proxy = event_loop.create_proxy();
+    let update_proxy = event_loop.create_proxy();
 
     let size = window.inner_size();
     let scale = window.scale_factor();
@@ -743,7 +764,7 @@ fn main() -> anyhow::Result<()> {
     let content = WebViewBuilder::new_with_web_context(&mut context)
         .with_html(LAUNCHER_HTML)
         .with_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT))
-        .with_initialization_script(INIT_SCRIPT)
+        .with_initialization_script(INIT_SCRIPT.replace("__VB_VERSION__", update::VERSION))
         .with_focused(true)
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(UserEvent::Title(title));
@@ -756,6 +777,8 @@ fn main() -> anyhow::Result<()> {
                 let _ = content_proxy.send_event(UserEvent::Home);
             } else if msg == "bar:show" {
                 let _ = content_proxy.send_event(UserEvent::BarShow);
+            } else if msg == "update:check" {
+                let _ = content_proxy.send_event(UserEvent::CheckUpdate);
             }
         })
         .with_new_window_req_handler(move |url, _features| {
@@ -781,6 +804,7 @@ fn main() -> anyhow::Result<()> {
                 "drawer:toggle" => Some(UserEvent::DrawerToggle),
                 "bar:hide" => Some(UserEvent::BarHide),
                 "home" => Some(UserEvent::Home),
+                "update:check" => Some(UserEvent::CheckUpdate),
                 _ => None,
             };
             if let Some(event) = event {
@@ -810,6 +834,9 @@ fn main() -> anyhow::Result<()> {
     );
     update_max_button(&bar, window.is_maximized());
     let _ = content.focus();
+
+    update::cleanup_stale();
+    update::start_startup_check(update_proxy.clone());
 
     let mut low_mem = false;
     event_loop.run(move |event, _, control_flow| {
@@ -979,6 +1006,15 @@ fn main() -> anyhow::Result<()> {
                         "window.__vbSetBarOverlay&&window.__vbSetBarOverlay({})",
                         offset
                     ));
+                }
+                UserEvent::CheckUpdate => {
+                    update::start_check(update_proxy.clone(), true);
+                }
+                UserEvent::UpdateReady(res) => {
+                    // 用户确认升级并成功启动助手后退出主程序，让安装器接管
+                    if update::handle_result(res) {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
             },
             _ => {}

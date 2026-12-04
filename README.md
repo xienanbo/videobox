@@ -4,7 +4,7 @@
 
 一个只为看视频而生的极简 Windows 视频壳。固定四个站点——**腾讯视频 / 爱奇艺 / 优酷 / 哔哩哔哩**，专用 profile 保持登录，单窗口、无地址栏、无扩展和多余功能，尽量压低内存和 CPU。
 
-技术栈是 **Rust + wry / WebView2**（Edge Chromium 内核），不是从零实现的浏览器引擎。程序本身约 900KB，复用系统自带的 WebView2 运行时。
+技术栈是 **Rust + wry / WebView2**（Edge Chromium 内核），不是从零实现的浏览器引擎。程序本身约 1.1MB（含自动更新模块），复用系统自带的 WebView2 运行时。
 
 - 开发/验证环境：Windows 11、WebView2 Runtime 158+、i5-8250U / 8GB / UHD 620、1920×1080 @125%
 - 当前状态：个人自用版本，已安装到本机并验证四站登录态、1080P 播放、全屏/最大化/拖拽
@@ -27,6 +27,7 @@
 
 ### 左侧站点抽屉
 - 鼠标悬停或点击左上角菜单，左侧浮出 248px 深的抽屉，列出四个站点 + 首页，当前站点高亮
+- 抽屉底部有「检查更新」和当前版本号；「检查更新」会立刻请求 GitHub Releases
 - 抽屉是 `position: fixed` 覆盖层，**不改变站点页面尺寸**，也不影响视频播放布局
 - 点空白处、× 或 Esc 关闭
 
@@ -115,7 +116,7 @@ nav:<url> / home
 content → Rust：
 
 ```text
-nav:<url> / home / bar:show
+nav:<url> / home / bar:show / update:check
 ```
 
 Rust → WebView（`evaluate_script`）：
@@ -148,14 +149,15 @@ __vbDrawerShow(bool) / __vbDrawerToggle() / __vbSetBarOverlay(px)
 - Rust stable
 - **Visual Studio Build Tools 2022**：C++ 工作负载 + Windows SDK（wry/webview2-com 在 Windows 上按 MSVC 构建）
 
-本机全局 rustup 默认是 GNU（另一个项目在用），本项目通过项目级 override 固定 MSVC：
+本项目固定用 MSVC 工具链（脚本里显式 `+stable-x86_64-pc-windows-msvc`，不依赖全局默认）：
 
 ```powershell
-rustup override set stable-x86_64-pc-windows-msvc
-cargo build --release
+.\tools\build.ps1
+# 或
+cargo +stable-x86_64-pc-windows-msvc build --release
 ```
 
-产物：`target\release\videobox.exe`（strip 后约 900KB）。
+产物：`target\release\videobox.exe`（strip 后约 1.1MB）。
 
 ### 依赖
 
@@ -165,6 +167,7 @@ cargo build --release
 | tao | 0.38 | 窗口/事件循环 |
 | webview2-com | 0.39 | 广告拦截、全屏事件 |
 | windows | 0.62 | Win32 API（窗口/图标/拖拽） |
+| windows-sys | 0.59 | 自动更新用 WinHTTP / BCrypt / ShellExecute 等 |
 | anyhow | 1 | 错误处理 |
 | embed-resource | 3 | 构建期嵌入图标资源 |
 
@@ -184,7 +187,7 @@ powershell -ExecutionPolicy Bypass -File make-icon.ps1
 
 ### 安装包（推荐）
 
-直接运行 `dist\VideoBox-Setup-0.1.0.exe`：
+从 [GitHub Releases](https://github.com/xienanbo/videobox/releases) 下载最新的 `VideoBox-Setup.exe`（或运行 `dist\VideoBox-Setup-<版本>.exe`）：
 
 - 安装到 `C:\Program Files\VideoBox`
 - 创建开始菜单快捷方式，可选桌面快捷方式
@@ -192,11 +195,7 @@ powershell -ExecutionPolicy Bypass -File make-icon.ps1
 - 需要 WebView2 Runtime（Windows 11 自带；缺失时安装器会提示）
 - 未签名，SmartScreen 提示时选择“更多信息 → 仍要运行”
 
-SHA256：
-
-```text
-76527F9D6164CCBF3B0EED5A08564F079139A7C057839D0721C6C86154FC0816
-```
+每个 Release 资产都带 GitHub 提供的 SHA-256 digest；安装包在下载升级时也会被客户端自行校验。
 
 ### 脚本安装（开发用）
 
@@ -232,6 +231,36 @@ ISCC.exe installer\videobox.iss
 
 输出 `dist\VideoBox-Setup-<version>.exe`。
 
+### 发版
+
+```powershell
+# 只编译 + 打包，不上传
+.\tools\release.ps1 -Version 1.2.0
+
+# 提交工作区、推送、创建 tag、上传 GitHub Release（需先 gh auth login）
+.\tools\release.ps1 -Version 1.2.0 -Publish
+```
+
+脚本会把安装包以固定资产名 `VideoBox-Setup.exe` 上传，自动更新依赖这个固定名和
+`/releases/latest/download/VideoBox-Setup.exe` 永久地址。
+
+---
+
+## 自动更新
+
+- 每次启动约 3 秒后，后台请求 `https://api.github.com/repos/xienanbo/videobox/releases/latest`，
+  从 `tag_name` 取版本，从资产 `VideoBox-Setup.exe` 的 `digest` 取 SHA-256；网络失败静默忽略。
+- 发现新版本时提示「立即升级 / 稍后提醒」；选择稍后再问「是否跳过这个版本」。
+  跳过的版本记在 `%LOCALAPPDATA%\VideoBox\update-skip.txt`，抽屉里的「检查更新」仍可手动升级。
+- 升级流程：下载安装包到 `%TEMP%\VideoBox\update` → 校验大小和 SHA-256 → 复制自身为临时助手 →
+  主程序退出 → 助手提权运行 Inno 安装包（Program Files 需要过一次 UAC）→ 安装完成后以
+  **普通权限**重启（Inno 从提权进程启动时拿不到原始用户令牌，所以重启由助手负责）。
+- 安装器静默参数：`/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS`。
+- 诊断命令（无界面，结果写 `%TEMP%\VideoBox\update\update.log`）：
+  - `videobox.exe --check-update`：退出码 0=最新 / 3=有更新 / 4=失败
+  - `videobox.exe --download-update`：退出码 0=成功 / 5=失败
+- 测试用环境变量 `VIDEOBOX_UPDATE_API` 可覆盖检查地址（http 只允许 127.0.0.1 / localhost）。
+
 ---
 
 ## 多机协作
@@ -239,7 +268,8 @@ ISCC.exe installer\videobox.iss
 - 远程仓库：`git@github.com:xienanbo/videobox.git`
 - 克隆：`git clone git@github.com:xienanbo/videobox.git`
 - 每台机器生成自己的 SSH key：`ssh-keygen -t ed25519 -C "videobox@<machine>"`，把 `.pub` 内容加到 GitHub → Settings → SSH and GPG keys
-- 构建前设置项目工具链：`rustup override set stable-x86_64-pc-windows-msvc`
+- 构建用 `.\tools\build.ps1`（脚本内已固定 MSVC 工具链）
+- 发版用 `.\tools\release.ps1 -Version x.y.z [-Publish]`
 - 提交前确认 `target/`、截图和日志没有进入暂存区（`.gitignore` 已排除）
 
 ## 数据与配置
@@ -248,6 +278,8 @@ ISCC.exe installer\videobox.iss
 |---|---|
 | `%LOCALAPPDATA%\VideoBox\profile` | WebView2 用户数据：登录 cookie、localStorage、缓存 |
 | `%LOCALAPPDATA%\VideoBox\settings.txt` | 全屏偏好：`1` 全屏 / `0` 正常 |
+| `%LOCALAPPDATA%\VideoBox\update-skip.txt` | 用户选择跳过的版本号 |
+| `%TEMP%\VideoBox\update` | 下载的安装包、更新助手副本和 `update.log` |
 
 - **备份登录**：关闭程序后复制整个 `profile` 目录即可（cookie 用 Windows DPAPI 加密，只在本机/本用户可解密）
 - **清除登录**：关闭程序后删除 `profile`
@@ -259,7 +291,8 @@ ISCC.exe installer\videobox.iss
 
 ```text
 videobox/
-├─ src/main.rs        # 全部 Rust 逻辑（窗口、两个 WebView、注入脚本、Win32）
+├─ src/main.rs        # 窗口、两个 WebView、注入脚本、Win32
+├─ src/update.rs      # 自动更新（GitHub Releases + WinHTTP + SHA-256）
 ├─ assets/
 │  ├─ VideoBox.ico    # 多尺寸图标（构建时嵌入 exe）
 │  └─ preview-256.png # README/预览用
@@ -267,10 +300,13 @@ videobox/
 ├─ videobox.rc        # 图标资源定义
 ├─ make-icon.ps1      # 生成图标
 ├─ install.ps1        # 管理员安装到 Program Files
+├─ tools/
+│  ├─ build.ps1       # 一键编译
+│  └─ release.ps1     # 发版：改版本号 → 编译 → 打包 → 上传 GitHub Release
 ├─ installer/
 │  └─ videobox.iss    # Inno Setup 安装脚本
 ├─ dist/
-│  └─ VideoBox-Setup-0.1.0.exe
+│  └─ VideoBox-Setup-<版本>.exe
 ├─ probe-play.ps1     # 开发用：播放时内存/CPU 采样
 ├─ Cargo.toml
 └─ README.md
@@ -287,7 +323,8 @@ videobox/
 - 站点改版可能让弹幕选择器、抽屉注入点失效，需要按新 DOM 调整
 - 贴片广告多数是服务端拼进视频流的，浏览器层拦不掉；本项目只拦页面广告/追踪请求
 - WebView2 的 DRM/Widevine 兼容性只验证了免费 1080P；会员 4K/DRM 片源未系统测试
-- 无自动更新，无代码签名；首次运行可能触发 SmartScreen 提示
+- 无代码签名；首次运行可能触发 SmartScreen 提示
+- 自动更新依赖 GitHub Releases 和资产 `digest` 字段；离线或访问受限时静默跳过
 - 仅支持 Windows；单实例 mutex 是会话级（同一用户会话内）
 
 ---
