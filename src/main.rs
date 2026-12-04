@@ -24,6 +24,14 @@ mod icons;
 mod update;
 
 const BAR_HEIGHT: f64 = 40.0;
+/// 精简布局下菜单的宽度
+const RAIL_WIDTH: f64 = 56.0;
+/// 完整布局下菜单的宽度
+const MENU_FULL_WIDTH: f64 = 248.0;
+/// 站点 logo / 首页 / 设置 / 收起 图标底色块的边长
+const TILE_SIZE: u32 = 26;
+/// 首页、设置、收起、展开矢量图标在色块内的边长（接近 logo 的视觉体量）
+const TILE_ICON: u32 = 14;
 
 // 两个 WebView：启动页（主）与后台预载的上次站点
 const WEBVIEW_MAIN: u8 = 0;
@@ -49,6 +57,13 @@ const PRELOAD_MUTE_JS: &str = r##"(function () {
   setInterval(muteAll, 800);
 })();"##;
 
+#[derive(Clone, Copy, PartialEq)]
+enum MenuPresent {
+    Hidden,
+    Hover,
+    Docked,
+}
+
 enum UserEvent {
     Navigate(String),
     Home,
@@ -56,8 +71,14 @@ enum UserEvent {
     BarMinimize,
     BarClose,
     ToggleImmersive,
-    DrawerShow,
-    DrawerToggle,
+    MenuHover,
+    MenuClick,
+    MenuZone,
+    MenuZoneLeave,
+    MenuEnter,
+    MenuLeave,
+    MenuHideIdle,
+    MenuToggleLayout,
     BarShow,
     BarHide,
     Title(String),
@@ -69,6 +90,7 @@ enum UserEvent {
     OpenSettings,
     SetStartup(String),
     SetPreload(bool),
+    SetAdblock(bool),
 }
 
 fn profile_dir() -> PathBuf {
@@ -233,6 +255,12 @@ struct Settings {
     immersive: bool,
     startup: StartupMode,
     preload_last: bool,
+    /// 菜单布局：true=精简图标栏，false=完整菜单（跨启动记忆）
+    compact: bool,
+    /// 上次退出时菜单是否为点击固定的占位模式（跨启动记忆）
+    docked: bool,
+    /// 尝试自动关闭开屏/弹层/信息流广告（默认开启）
+    adblock: bool,
 }
 
 impl Default for Settings {
@@ -241,6 +269,9 @@ impl Default for Settings {
             immersive: false,
             startup: StartupMode::Home,
             preload_last: true,
+            compact: false,
+            docked: false,
+            adblock: true,
         }
     }
 }
@@ -271,6 +302,9 @@ fn load_settings() -> Settings {
                 }
             }
             "preload_last" => s.preload_last = v == "1" || v == "true",
+            "compact" => s.compact = v == "1" || v == "true",
+            "docked" => s.docked = v == "1" || v == "true",
+            "adblock" => s.adblock = v == "1" || v == "true",
             _ => {}
         }
     }
@@ -283,10 +317,13 @@ fn save_settings(s: &Settings) {
         let _ = fs::create_dir_all(dir);
     }
     let text = format!(
-        "; VideoBox 设置\nimmersive={}\nstartup={}\npreload_last={}\n",
+        "; VideoBox 设置\nimmersive={}\nstartup={}\npreload_last={}\ncompact={}\ndocked={}\nadblock={}\n",
         s.immersive as u8,
         s.startup.as_key(),
-        s.preload_last as u8
+        s.preload_last as u8,
+        s.compact as u8,
+        s.docked as u8,
+        s.adblock as u8
     );
     let _ = fs::write(path, text);
 }
@@ -297,6 +334,13 @@ fn launcher_html(icons: &BTreeMap<String, String>) -> String {
 
 fn push_icons(webview: &WebView, icons: &BTreeMap<String, String>) {
     let _ = webview.evaluate_script(&icons::apply_script(icons));
+}
+
+fn push_menu_icons(menu: &WebView, icons: &BTreeMap<String, String>) {
+    let _ = menu.evaluate_script(&format!(
+        "window.__vbSetRailIcons&&window.__vbSetRailIcons({})",
+        icons::json(icons)
+    ));
 }
 
 fn short_title(url: &str, page_title: &str) -> String {
@@ -321,6 +365,13 @@ fn short_title(url: &str, page_title: &str) -> String {
     page_title.chars().take(60).collect()
 }
 
+fn menu_set_active_site(menu: &WebView, url: &str) {
+    let _ = menu.evaluate_script(&format!(
+        "window.__vbSetActiveSite&&window.__vbSetActiveSite({:?})",
+        url_host(url)
+    ));
+}
+
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect {
         position: LogicalPosition::new(x, y).into(),
@@ -328,12 +379,25 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     }
 }
 
+fn menu_width(compact: bool) -> f64 {
+    if compact {
+        RAIL_WIDTH
+    } else {
+        MENU_FULL_WIDTH
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_bounds(
     window: &Window,
     content: &WebView,
     bar: &WebView,
+    menu: &WebView,
     immersive: bool,
     bar_shown: bool,
+    compact: bool,
+    menu_shown: bool,
+    docked: bool,
 ) {
     let size = window.inner_size();
     if size.width == 0 || size.height == 0 {
@@ -342,9 +406,11 @@ fn update_bounds(
     let scale = window.scale_factor();
     let w = size.width as f64 / scale;
     let h = size.height as f64 / scale;
+    let mw = menu_width(compact);
+    let left = if docked && menu_shown { mw } else { 0.0 };
 
     if immersive {
-        let _ = content.set_bounds(rect(0.0, 0.0, w, h));
+        let _ = content.set_bounds(rect(left, 0.0, w - left, h));
         if bar_shown {
             let _ = bar.set_bounds(rect(0.0, 0.0, w, BAR_HEIGHT));
             let _ = bar.set_visible(true);
@@ -352,10 +418,14 @@ fn update_bounds(
             let _ = bar.set_visible(false);
         }
     } else {
-        let _ = content.set_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT));
+        let _ = content.set_bounds(rect(left, BAR_HEIGHT, w - left, h - BAR_HEIGHT));
         let _ = bar.set_bounds(rect(0.0, 0.0, w, BAR_HEIGHT));
         let _ = bar.set_visible(true);
     }
+
+    let top = if !immersive || bar_shown { BAR_HEIGHT } else { 0.0 };
+    let _ = menu.set_bounds(rect(0.0, top, mw, h - top));
+    let _ = menu.set_visible(menu_shown);
 }
 
 fn restore_rect(window: &Window) -> (i32, i32, i32, i32) {
@@ -462,6 +532,105 @@ fn drag_window_impl(window: &Window, delay_ms: u64) {
     });
 }
 
+/// 最大化窗口的标题栏按下：只有真正拖动超过系统阈值才还原成窗口，
+/// 单击（没有位移）不还原，双击由 bar 的 dblclick 单独处理。
+#[cfg(windows)]
+fn drag_restore_impl(window: &Window, restore: (i32, i32, i32, i32)) {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, GetWindowPlacement, GetWindowRect, SetWindowPlacement,
+        SetWindowPos, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_SHOWNORMAL, WINDOWPLACEMENT,
+    };
+
+    let hwnd = window.hwnd() as isize;
+    std::thread::spawn(move || unsafe {
+        let hwnd = HWND(hwnd as _);
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return;
+        }
+        let start = (pt.x, pt.y);
+        let tx = GetSystemMetrics(SM_CXDRAG).max(3);
+        let ty = GetSystemMetrics(SM_CYDRAG).max(3);
+
+        // 先等位移超过拖动阈值；期间松手就是普通单击，不做还原
+        loop {
+            let state = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
+            if state & 0x8000 == 0 {
+                return;
+            }
+            if GetCursorPos(&mut pt).is_err() {
+                return;
+            }
+            if (pt.x - start.0).abs() > tx || (pt.y - start.1).abs() > ty {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 超过阈值：从最大化还原，并让按住的那一点继续留在指针下。
+        // 按指针在最大化标题栏上的横向比例，映射到还原后窗口的同一比例位置。
+        let mut max_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut max_rect).is_err() {
+            return;
+        }
+        let mw = (max_rect.right - max_rect.left).max(1) as f64;
+        // 以按下时的抓取点（而不是越过阈值的时刻）计算比例，保证“抓住的那一点”始终跟着指针
+        let frac = ((start.0 - max_rect.left) as f64 / mw).clamp(0.0, 1.0);
+        let (_, _, w, h) = restore;
+        let nx = start.0 - (frac * w as f64).round() as i32;
+        let ny = max_rect.top;
+
+        let mut placement = WINDOWPLACEMENT::default();
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let _ = GetWindowPlacement(hwnd, &mut placement);
+        placement.showCmd = SW_SHOWNORMAL.0 as u32;
+        placement.rcNormalPosition = RECT {
+            left: nx,
+            top: ny,
+            right: nx + w,
+            bottom: ny + h,
+        };
+        let _ = SetWindowPlacement(hwnd, &placement);
+        // SetWindowPlacement 会按窗口边框/工作区微调位置，纠正回目标矩形，抓取点才真正贴着指针
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && (rect.left != nx || rect.top != ny
+                || rect.right - rect.left != w || rect.bottom - rect.top != h)
+        {
+            let _ = SetWindowPos(hwnd, None, nx, ny, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return;
+            }
+        }
+        let base = (rect.left, rect.top);
+
+        loop {
+            let state = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
+            if state & 0x8000 == 0 {
+                break;
+            }
+            if GetCursorPos(&mut pt).is_err() {
+                break;
+            }
+            let x = base.0 + (pt.x - start.0);
+            let y = base.1 + (pt.y - start.1);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+}
+
 #[cfg(windows)]
 fn minimize_window(window: &Window) {
     use windows::Win32::Foundation::HWND;
@@ -472,12 +641,17 @@ fn minimize_window(window: &Window) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_mode(
     window: &Window,
     content: &WebView,
     bar: &WebView,
+    menu: &WebView,
     immersive: bool,
     bar_shown: &mut bool,
+    compact: bool,
+    menu_shown: bool,
+    docked: bool,
 ) {
     if immersive {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -490,39 +664,53 @@ fn apply_mode(
         let _ = bar.set_visible(true);
     }
 
-    update_bounds(window, content, bar, immersive, *bar_shown);
+    update_bounds(
+        window, content, bar, menu, immersive, *bar_shown, compact, menu_shown, docked,
+    );
     let _ = bar.evaluate_script(&format!(
         "window.__vbSetFullscreen&&window.__vbSetFullscreen({})",
         immersive
     ));
-    let offset = if immersive && *bar_shown { BAR_HEIGHT } else { 0.0 };
-    let _ = content.evaluate_script(&format!(
-        "window.__vbSetBarOverlay&&window.__vbSetBarOverlay({})",
-        offset
-    ));
 }
 
-fn show_bar(window: &Window, content: &WebView, bar: &WebView, immersive: bool, bar_shown: &mut bool) {
+#[allow(clippy::too_many_arguments)]
+fn show_bar(
+    window: &Window,
+    content: &WebView,
+    bar: &WebView,
+    menu: &WebView,
+    immersive: bool,
+    bar_shown: &mut bool,
+    compact: bool,
+    menu_shown: bool,
+    docked: bool,
+) {
     if !immersive || *bar_shown {
         return;
     }
     *bar_shown = true;
     let _ = bar.set_visible(true);
-    update_bounds(window, content, bar, true, true);
-    let _ = content.evaluate_script(
-        "window.__vbSetBarOverlay&&window.__vbSetBarOverlay(40)",
-    );
+    update_bounds(window, content, bar, menu, true, true, compact, menu_shown, docked);
 }
 
-fn hide_bar(content: &WebView, bar: &WebView, immersive: bool, bar_shown: &mut bool) {
+#[allow(clippy::too_many_arguments)]
+fn hide_bar(
+    window: &Window,
+    content: &WebView,
+    bar: &WebView,
+    menu: &WebView,
+    immersive: bool,
+    bar_shown: &mut bool,
+    compact: bool,
+    menu_shown: bool,
+    docked: bool,
+) {
     if !immersive || !*bar_shown {
         return;
     }
     *bar_shown = false;
     let _ = bar.set_visible(false);
-    let _ = content.evaluate_script(
-        "window.__vbSetBarOverlay&&window.__vbSetBarOverlay(0)",
-    );
+    update_bounds(window, content, bar, menu, true, false, compact, menu_shown, docked);
 }
 
 #[cfg(windows)]
@@ -555,6 +743,26 @@ fn set_window_icon(window: &Window) {
             Some(WPARAM(ICON_SMALL as usize)),
             Some(LPARAM(icon.0 as isize)),
         );
+    }
+}
+
+/// 把窗口类的背景刷成深色，首帧/尺寸变化时不再露出系统白底。
+#[cfg(windows)]
+fn set_dark_window_background(window: &Window) {
+    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetClassLongPtrW, GCLP_HBRBACKGROUND,
+    };
+
+    unsafe {
+        let brush = CreateSolidBrush(0x001b130f);
+        if !brush.is_null() {
+            let _ = SetClassLongPtrW(
+                window.hwnd() as _,
+                GCLP_HBRBACKGROUND,
+                brush as isize,
+            );
+        }
     }
 }
 
@@ -721,8 +929,20 @@ const BAR_HTML: &str = r##"<!doctype html>
 </div>
 <script>
   var vbIpc = function (m) { try { window.ipc.postMessage(m); } catch (e) {} };
-  document.getElementById('menu').addEventListener('mouseenter', function () { vbIpc('drawer:show'); });
-  document.getElementById('menu').addEventListener('click', function () { vbIpc('drawer:show'); });
+  // 悬停 = 悬浮菜单；点击 = 固定占位菜单（点击模式下悬停不生效，由 Rust 侧判定）
+  document.getElementById('menu').addEventListener('mouseenter', function () { vbIpc('menu:hover'); });
+  document.getElementById('menu').addEventListener('click', function () { vbIpc('menu:click'); });
+  // 菜单宽度的热区：与菜单同宽，从标题栏下沿延伸到菜单面板
+  var MENU_W = __VB_MENU_W__, inZone = false;
+  window.__vbSetMenuWidth = function (w) { if (w) MENU_W = w; };
+  document.addEventListener('mousemove', function (e) {
+    if (e.clientX < MENU_W) {
+      if (!inZone) { inZone = true; vbIpc('menu:zone'); }
+    } else if (inZone) {
+      inZone = false;
+      vbIpc('menu:zone-leave');
+    }
+  });
   document.getElementById('fs').addEventListener('click', function () { vbIpc('win:fullscreen'); });
   document.getElementById('min').addEventListener('click', function () { vbIpc('win:min'); });
   document.getElementById('max').addEventListener('click', function () { vbIpc('win:maximize'); });
@@ -758,10 +978,148 @@ const BAR_HTML: &str = r##"<!doctype html>
   var hideTimer = null;
   document.body.addEventListener('mouseleave', function () {
     hideTimer = setTimeout(function () { vbIpc('bar:hide'); }, 600);
+    if (inZone) { inZone = false; vbIpc('menu:zone-leave'); }
   });
   document.body.addEventListener('mouseenter', function () {
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
   });
+  document.addEventListener('keydown', function (e) {
+    if (!e.altKey) return;
+    var sites = ['https://v.qq.com','https://www.iqiyi.com','https://www.youku.com','https://www.bilibili.com','https://www.mgtv.com'];
+    if (e.key >= '1' && e.key <= '5') { vbIpc('nav:' + sites[+e.key - 1]); e.preventDefault(); }
+    if (e.key === 'h' || e.key === 'H') { vbIpc('home'); e.preventDefault(); }
+  });
+</script>
+</body></html>"##;
+
+// 左侧菜单：悬浮（悬停触发）或固定占位（点击触发），布局在完整/精简之间切换并记忆
+const MENU_HTML: &str = r##"<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#0f131b; color:#e8ecf3;
+    font:13px "Segoe UI","Microsoft YaHei UI",sans-serif; user-select:none; }
+  body { display:flex; flex-direction:column; padding:10px 0; border-right:1px solid rgba(255,255,255,.08);
+    overflow-y:auto; overflow-x:hidden; }
+  .sp { flex:1 1 auto; min-height:8px; }
+  .item { height:40px; border-radius:10px; display:flex; align-items:center; flex:none; overflow:hidden;
+    cursor:pointer; margin:0 8px 6px 8px; padding-left:7px; gap:10px; }
+  .item:hover { background:rgba(255,255,255,.08); }
+  .item.active { background:rgba(255,255,255,.09); }
+  .logo { width:__VB_TILE__px; height:__VB_TILE__px; border-radius:7px; color:#fff; font-size:12px; font-weight:700;
+    display:flex; align-items:center; justify-content:center; overflow:hidden; flex:none; }
+  .logo img { width:100%; height:100%; object-fit:contain; display:block; }
+  .logo svg { width:__VB_ICON__px; height:__VB_ICON__px; display:block; }
+  .label { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  /* 精简布局：只留 logo；行宽 40 居中，图标列和完整布局保持同一位置 */
+  body.compact .item { width:40px; margin:0 auto 6px auto; padding-left:0; justify-content:center; }
+  body.compact .label { display:none; }
+  .bottom { flex:none; }
+  .version-row { height:32px; margin:0 8px 6px 8px; display:flex; align-items:center; gap:10px;
+    font-size:11px; color:#66718a; position:relative; }
+  /* 悬停「收起」时按菜单项同款整行高亮（232×40），行本身仍保持 32 高 */
+  .version-row::before { content:''; position:absolute; left:0; right:0; top:-4px; height:40px;
+    border-radius:10px; background:rgba(255,255,255,.08); opacity:0; pointer-events:none; }
+  .version-row.hot::before { opacity:1; }
+  .version-row > * { position:relative; z-index:1; }
+  body.compact .version-row { display:none; }
+  .ver { white-space:nowrap; flex:none; }
+  #update { font-size:11px; line-height:16px; color:#7d889b; cursor:pointer; padding:2px 4px;
+    border-radius:4px; display:inline-flex; align-items:center; white-space:nowrap; flex:none; }
+  #update:hover { color:#cfd7e4; }
+  .spin { width:11px; height:11px; margin-left:6px; border:1.5px solid rgba(255,255,255,.22);
+    border-top-color:#22d3ee; border-radius:50%; display:none; animation:spin .7s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .toggle { width:40px; height:40px; border-radius:10px; display:flex; align-items:center; justify-content:center;
+    flex:none; cursor:pointer; color:#c9d3e3; }
+  .toggle:hover { background:rgba(255,255,255,.08); }
+  .version-row .toggle:hover { background:transparent; }
+  .toggle svg { width:__VB_ICON__px; height:__VB_ICON__px; display:block; }
+  .compact-only { display:none; margin:0 auto 6px auto; }
+  body.compact .compact-only { display:flex; }
+  /* 精简布局的展开按钮与完整布局的收起按钮垂直对齐 */
+  #expand { position:relative; top:4px; }
+</style></head><body class="__VB_COMPACT__">
+  <div class="item" data-url="home" title="首页"><span class="logo" style="background:#2b3345"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.2 12 3l9 7.2"/><path d="M5.2 9.2V21h13.6V9.2"/><path d="M9.6 21v-5.6h4.8V21"/></svg></span><span class="label">首页</span></div>
+  <div class="item" data-url="https://v.qq.com" title="腾讯视频"><span class="logo" data-icon="qq" style="background:#00a870">腾</span><span class="label">腾讯视频</span></div>
+  <div class="item" data-url="https://www.iqiyi.com" title="爱奇艺"><span class="logo" data-icon="iqiyi" style="background:#00be06">奇</span><span class="label">爱奇艺</span></div>
+  <div class="item" data-url="https://www.youku.com" title="优酷"><span class="logo" data-icon="youku" style="background:#1f8fff">优</span><span class="label">优酷</span></div>
+  <div class="item" data-url="https://www.bilibili.com" title="哔哩哔哩"><span class="logo" data-icon="bilibili" style="background:#fb7299">B</span><span class="label">哔哩哔哩</span></div>
+  <div class="item" data-url="https://www.mgtv.com" title="芒果TV"><span class="logo" data-icon="mgtv" style="background:#ff6a00">芒</span><span class="label">芒果TV</span></div>
+  <div class="sp"></div>
+  <div class="item" data-url="settings:open" title="设置"><span class="logo" style="background:#2b3345"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="label">设置</span></div>
+  <div class="bottom">
+    <div class="version-row">
+      <span class="toggle" id="collapse" title="收起为图标栏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></span>
+      <span class="ver">VideoBox v__VB_VERSION__</span>
+      <span id="update" title="检查更新">检查更新<span class="spin" id="spin"></span></span>
+    </div>
+    <div class="toggle compact-only" id="expand" title="展开菜单"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></div>
+  </div>
+<script>
+  var menuIcons = __VB_MENU_ICON_MAP__ || {};
+  function applyMenuIcons(map) {
+    menuIcons = map || menuIcons || {};
+    var els = document.querySelectorAll('.logo[data-icon]');
+    for (var i = 0; i < els.length; i++) {
+      var key = els[i].getAttribute('data-icon');
+      var src = menuIcons[key];
+      if (!src || els[i].querySelector('img')) continue;
+      els[i].style.background = 'transparent';
+      els[i].textContent = '';
+      var img = document.createElement('img');
+      img.src = src; img.alt = '';
+      els[i].appendChild(img);
+    }
+  }
+  window.__vbSetMenuIcons = applyMenuIcons;
+  window.__vbSetCompact = function (on) { document.body.classList.toggle('compact', !!on); };
+  window.__vbSetActiveSite = function (host) {
+    var items = document.querySelectorAll('.item[data-url]');
+    for (var i = 0; i < items.length; i++) {
+      var u = items[i].getAttribute('data-url');
+      var on = false;
+      if (u === 'home') on = !host;
+      else if (u !== 'settings:open') on = !!host && u.indexOf(host) >= 0;
+      items[i].classList.toggle('active', on);
+    }
+  };
+  applyMenuIcons(menuIcons);
+  function vbIpc(m) { try { window.ipc.postMessage(m); } catch (e) {} }
+  document.addEventListener('mouseenter', function () { vbIpc('menu:enter'); });
+  document.addEventListener('mouseleave', function () { vbIpc('menu:leave'); });
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('#collapse, #expand')) { vbIpc('menu:toggle-layout'); return; }
+    var upd = t.closest('#update');
+    if (upd) {
+      if (upd.style.pointerEvents === 'none') return;
+      var spin = document.getElementById('spin');
+      if (spin) spin.style.display = 'inline-block';
+      upd.style.pointerEvents = 'none';
+      vbIpc('update:check');
+      return;
+    }
+    var el = t.closest('.item[data-url]');
+    if (!el) return;
+    var u = el.getAttribute('data-url');
+    if (u === 'home' || u === 'settings:open') vbIpc(u);
+    else vbIpc('nav:' + u);
+  });
+  (function () {
+    var col = document.getElementById('collapse');
+    var row = col && col.closest ? col.closest('.version-row') : null;
+    if (col && row) {
+      col.addEventListener('mouseenter', function () { row.classList.add('hot'); });
+      col.addEventListener('mouseleave', function () { row.classList.remove('hot'); });
+    }
+  })();
+  window.__vbUpdateDone = function () {
+    var spin = document.getElementById('spin');
+    if (spin) spin.style.display = 'none';
+    var upd = document.getElementById('update');
+    if (upd) upd.style.pointerEvents = '';
+  };
   document.addEventListener('keydown', function (e) {
     if (!e.altKey) return;
     var sites = ['https://v.qq.com','https://www.iqiyi.com','https://www.youku.com','https://www.bilibili.com','https://www.mgtv.com'];
@@ -903,6 +1261,12 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
       <div><div class="name">打开最后访问的视频页面</div><div class="desc">直接回到上次的具体页面（登录状态和播放进度由站点恢复）</div></div>
     </label>
   </div>
+  <div class="group" style="margin-top:14px">
+    <label class="opt">
+      <input type="checkbox" id="adblock">
+      <div><div class="name">尝试关闭广告</div><div class="desc">自动关闭开屏广告、弹层广告，并隐藏推荐流里的广告位（重新启动后生效）</div></div>
+    </label>
+  </div>
   <div class="foot"><span>VideoBox <span id="ver"></span></span><a id="home">返回首页</a></div>
   <div class="toast" id="toast">已保存</div>
 </div>
@@ -939,6 +1303,11 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
     send('settings:preload:' + (this.checked ? 1 : 0));
     toast();
   });
+  $('adblock').checked = !!cfg.adblock;
+  $('adblock').addEventListener('change', function () {
+    send('settings:adblock:' + (this.checked ? 1 : 0));
+    toast();
+  });
   $('home').addEventListener('click', function () { send('home'); });
   sync();
 </script>
@@ -947,9 +1316,10 @@ const SETTINGS_HTML: &str = r##"<!doctype html>
 
 fn settings_html(settings: &Settings) -> String {
     let json = format!(
-        "{{\"startup\":\"{}\",\"preload\":{},\"version\":\"{}\"}}",
+        "{{\"startup\":\"{}\",\"preload\":{},\"adblock\":{},\"version\":\"{}\"}}",
         settings.startup.as_key(),
         settings.preload_last,
+        settings.adblock,
         update::VERSION
     );
     SETTINGS_HTML.replace("__VB_SETTINGS_JSON__", &json)
@@ -961,10 +1331,8 @@ const INIT_SCRIPT: &str = r##"(function () {
   window.__vbInjected = true;
   window.__vbIcons = window.__vbIcons || __VB_ICON_MAP__;
 
-  var host = location.hostname || '';
   var css = 'html,body,*{scrollbar-width:none!important}' +
-    '*::-webkit-scrollbar{width:0!important;height:0!important}' +
-    '#__vbDrawerRoot .__vbItem:hover{background:rgba(255,255,255,.08)!important}';
+    '*::-webkit-scrollbar{width:0!important;height:0!important}';
 
   // 弹幕开关完全交给站点自己记忆（localStorage / 账号设置），这里不改写、不自动点击。
 
@@ -979,81 +1347,6 @@ const INIT_SCRIPT: &str = r##"(function () {
       root.appendChild(st);
     } catch (e) {}
   }
-
-  var drawerRoot = null, drawerPanel = null, drawerBackdrop = null;
-  var drawerOpen = false, barOverlay = 0;
-
-  function buildDrawer() {
-    if (drawerRoot || !document.body) return;
-    try {
-      drawerRoot = document.createElement('div');
-      drawerRoot.id = '__vbDrawerRoot';
-      drawerRoot.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;';
-      drawerBackdrop = document.createElement('div');
-      drawerBackdrop.style.cssText = 'position:absolute;inset:0;background:rgba(0,0,0,.38);opacity:0;transition:opacity .18s;pointer-events:none;';
-      drawerPanel = document.createElement('div');
-      drawerPanel.style.cssText = 'position:absolute;left:0;top:' + barOverlay + 'px;bottom:0;width:248px;background:rgba(15,19,27,.97);border-right:1px solid rgba(255,255,255,.08);transform:translateX(-102%);transition:transform .2s ease;pointer-events:auto;box-sizing:border-box;padding:14px 12px;font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;color:#e8ecf3;overflow:auto;';
-
-      var sites = [
-        ['腾讯视频', 'https://v.qq.com', '#00a870', '腾', 'v.qq.com', 'qq'],
-        ['爱奇艺', 'https://www.iqiyi.com', '#00be06', '奇', 'iqiyi.com', 'iqiyi'],
-        ['优酷', 'https://www.youku.com', '#1f8fff', '优', 'youku.com', 'youku'],
-        ['哔哩哔哩', 'https://www.bilibili.com', '#fb7299', 'B', 'bilibili.com', 'bilibili'],
-        ['芒果TV', 'https://www.mgtv.com', '#ff6a00', '芒', 'mgtv.com', 'mgtv'],
-        ['首页', 'home', '#2b3345', '⌂', '', ''],
-        ['检查更新', 'update:check', '#2b3345', '⟳', '', ''],
-        ['设置', 'settings:open', '#2b3345', '⚙', '', '']
-      ];
-      var html = '<div style="display:flex;align-items:center;justify-content:space-between;margin:4px 6px 14px">' +
-        '<span style="font-size:12px;color:#7d889b;letter-spacing:.5px">切换站点</span>' +
-        '<span id="__vbDrawerClose" style="width:24px;height:24px;line-height:24px;text-align:center;border-radius:6px;cursor:pointer;color:#8b96a8">✕</span></div>';
-      for (var i = 0; i < sites.length; i++) {
-        var s = sites[i];
-        var active = s[1] === 'home' ? (host === '')
-          : (s[1] === 'update:check' ? false : (host.indexOf(s[4]) >= 0));
-        html += '<div class="__vbItem" data-url="' + s[1] + '" data-icon="' + s[5] + '" style="display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;margin-bottom:4px;' +
-          (active ? 'background:rgba(255,255,255,.09);' : '') + '">' +
-          '<span class="__vbIcon" style="width:26px;height:26px;border-radius:7px;background:' + s[2] + ';color:#fff;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none">' + s[3] + '</span>' +
-          '<span style="font-size:13px">' + s[0] + '</span></div>';
-      }
-      html += '<div style="margin:18px 8px 4px;font-size:11px;color:#66718a">VideoBox v__VB_VERSION__</div>';
-      drawerPanel.innerHTML = html;
-      var items = drawerPanel.querySelectorAll('.__vbItem');
-      for (var j = 0; j < items.length; j++) {
-        items[j].addEventListener('click', function () {
-          var u = this.getAttribute('data-url');
-          if (u === 'home') { try { window.ipc.postMessage('home'); } catch (e) {} }
-          else if (u === 'update:check') { try { window.ipc.postMessage('update:check'); } catch (e) {} }
-          else if (u === 'settings:open') { try { window.ipc.postMessage('settings:open'); } catch (e) {} }
-          else { try { window.ipc.postMessage('nav:' + u); } catch (e) {} }
-          setDrawer(false);
-        });
-      }
-      var closeBtn = drawerPanel.querySelector('#__vbDrawerClose');
-      if (closeBtn) closeBtn.addEventListener('click', function () { setDrawer(false); });
-      drawerBackdrop.addEventListener('click', function () { setDrawer(false); });
-      drawerRoot.appendChild(drawerBackdrop);
-      drawerRoot.appendChild(drawerPanel);
-      document.body.appendChild(drawerRoot);
-      applyIcons();
-    } catch (e) {}
-  }
-
-  function setDrawer(open) {
-    if (!drawerRoot) buildDrawer();
-    if (!drawerRoot) return;
-    drawerOpen = !!open;
-    drawerPanel.style.transform = open ? 'translateX(0)' : 'translateX(-102%)';
-    drawerBackdrop.style.opacity = open ? '1' : '0';
-    drawerBackdrop.style.pointerEvents = open ? 'auto' : 'none';
-    drawerRoot.style.pointerEvents = open ? 'auto' : 'none';
-  }
-  window.__vbDrawerShow = function (v) { setDrawer(!!v); };
-  window.__vbDrawerToggle = function () { setDrawer(!drawerOpen); };
-  window.__vbSetBarOverlay = function (px) {
-    barOverlay = px || 0;
-    if (drawerPanel) drawerPanel.style.top = barOverlay + 'px';
-  };
 
   function makeIconImg(key) {
     var src = null;
@@ -1078,10 +1371,6 @@ const INIT_SCRIPT: &str = r##"(function () {
 
   function applyIcons() {
     try {
-      var items = document.querySelectorAll('.__vbItem[data-icon]');
-      for (var i = 0; i < items.length; i++) {
-        fillIcon(items[i].querySelector('.__vbIcon'), items[i].getAttribute('data-icon'));
-      }
       var cards = document.querySelectorAll('.card[data-site]');
       for (var j = 0; j < cards.length; j++) {
         fillIcon(cards[j].querySelector('.logo'), cards[j].getAttribute('data-site'));
@@ -1094,11 +1383,228 @@ const INIT_SCRIPT: &str = r##"(function () {
     applyIcons();
   };
 
-  function boot() { injectCss(); buildDrawer(); applyIcons(); }
+  function boot() { injectCss(); applyIcons(); }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
   boot();
   var retries = 0;
   var bootTimer = setInterval(function () { boot(); if (++retries >= 20) clearInterval(bootTimer); }, 1000);
+
+  // ---- 广告清理：开屏/弹层/信息流/前贴片（默认开启，可在设置里关闭） ----
+  // 思路尽量通用：
+  //   1) 已知站点的开屏广告容器在首帧前就用 CSS 隐藏，避免闪一下；
+  //   2) 任何出现“广告倒计时”的覆盖层，向上找到广告容器隐藏（兜底新样式）；
+  //   3) 任何带“广告”角标的信息流卡片，隐藏它所在的卡片；
+  //   4) “跳过广告/关闭广告/跳过片头”等按钮自动点击（含 ::before 文字）。
+  var ADBLOCK_ON = __VB_ADBLOCK__;
+  function vbAdStart() {
+    if (!ADBLOCK_ON || window.__vbAdRunning) return;
+    if (!/^https?:$/.test(location.protocol)) return;
+    window.__vbAdRunning = true;
+
+    function adCls(el) {
+      if (!el) return '';
+      var c = el.className;
+      if (typeof c === 'string') return c + ' ' + (el.id || '');
+      if (c && typeof c.baseVal === 'string') return c.baseVal + ' ' + (el.id || '');
+      return (el.id || '');
+    }
+
+    function adVisible(el) {
+      try {
+        var r = el.getBoundingClientRect();
+        var cs = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && +cs.opacity > 0;
+      } catch (e) { return false; }
+    }
+
+    function adHide(el) {
+      if (!el || el.__vbAdHidden) return;
+      el.__vbAdHidden = true;
+      try { el.style.setProperty('display', 'none', 'important'); } catch (e) {}
+    }
+
+    function adInjectCss() {
+      if (document.getElementById('__vbAdStyle')) return;
+      var root = document.head || document.documentElement;
+      if (!root) return;
+      try {
+        var st = document.createElement('style');
+        st.id = '__vbAdStyle';
+        var css = '.m-top-ad,.feed-ad,.ad-wrapper,.ad_card,.ad-custom-wrap,.ad-box,.ad_wrap,[class*="adDrawer_"]{display:none!important}';
+        // 爱奇艺开屏广告：首帧前直接隐藏，避免闪一下
+        if (/iqiyi\.com$/i.test(location.hostname)) {
+          css += '[class*="adScreen"]{display:none!important}';
+        }
+        st.textContent = css;
+        root.appendChild(st);
+      } catch (e) {}
+    }
+
+    // 信息流广告：角标文字恰好是“广告”，隐藏它所在的卡片
+    function adHideFeeds() {
+      var badges = document.querySelectorAll('span,div,i,em,b,a');
+      for (var i = 0; i < badges.length; i++) {
+        var b = badges[i];
+        if (b.childElementCount > 2) continue;
+        if ((b.textContent || '').trim() !== '广告') continue;
+        var p = b, card = null;
+        for (var d = 0; d < 6 && p.parentElement; d++) {
+          p = p.parentElement;
+          if (/card|item|feed|video|cover|poster|drawer/i.test(adCls(p))) {
+            var r = p.getBoundingClientRect();
+            if (r.width >= 60 && r.height >= 40 && r.width <= 1200 && r.height <= 700) { card = p; break; }
+          }
+        }
+        if (card) adHide(card);
+      }
+      // 已知的广告位容器（内联 !important 的样式用 display 覆盖）
+      var direct = document.querySelectorAll(
+        '[class*="adDrawer_"],.ad_card,.ad-custom-wrap,.ad-box,.ad-wrapper,.feed-ad,.m-top-ad'
+      );
+      for (var j = 0; j < direct.length; j++) adHide(direct[j]);
+    }
+
+    // 首屏轮播里的推广位：整格摘除，避免留下空白格
+    function adRemoveCarouselAds() {
+      // 腾讯视频：缩略图轮播中的推广图（class=poster-ad，素材域名 pgdt.gtimg.cn）
+      var items = document.querySelectorAll('.focus-list__item');
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it.querySelector('img.poster-ad') || /pgdt\.gtimg\.cn/.test(it.innerHTML)) {
+          if (it.parentNode) it.parentNode.removeChild(it);
+        }
+      }
+      // 优酷：横向滑动条里的广告卡（角标可能是 tag_ad_，也可能只是文字“广告”），
+      // 连外层槽位一起移除，避免轮播里留下空白格
+      var slots = document.querySelectorAll('[class*="bullet_wrap_"]');
+      for (var j = 0; j < slots.length; j++) {
+        var slot = slots[j];
+        var hit = slot.querySelector('[class*="tag_ad_"]');
+        if (!hit) {
+          var marks = slot.querySelectorAll('span,div,em,i,b');
+          for (var k = 0; k < marks.length; k++) {
+            if (marks[k].childElementCount <= 1 && (marks[k].textContent || '').trim() === '广告') {
+              hit = marks[k];
+              break;
+            }
+          }
+        }
+        if (hit && slot.parentNode) slot.parentNode.removeChild(slot);
+      }
+    }
+
+    // 开屏/弹层广告：出现倒计时文字即视为广告覆盖层，向上找到广告容器隐藏。
+    // 只藏最内层广告容器（display:none 让下面的页面内容立刻露出来），
+    // 不能提前用 CSS 藏，否则芒果TV的轮播初始化会被卡住。
+    function adHideSplash() {
+      var all = document.querySelectorAll('body *');
+      for (var i = 0; i < all.length; i++) {
+        var el = all[i];
+        if (el.childElementCount > 6) continue;
+        if ((el.textContent || '').indexOf('广告倒计时') < 0) continue;
+        var root = el, found = null;
+        for (var d = 0; d < 8 && root.parentElement; d++) {
+          root = root.parentElement;
+          var c = adCls(root) + ' ' + (root.getAttribute('data-track-id') || '') +
+            ' ' + (root.getAttribute('data-ai-entity') || '');
+          if (/mgad__screen(\s|$)|adScreen|focus-home-ad|(^|\s)ad(\s|$)|广告/i.test(c)) {
+            found = root;
+            break;
+          }
+        }
+        if (!found) {
+          // 兜底：覆盖视口较大、绝对/固定定位的祖先
+          root = el;
+          for (var k = 0; k < 6 && root.parentElement; k++) {
+            root = root.parentElement;
+            var r = root.getBoundingClientRect();
+            var pos = '';
+            try { pos = getComputedStyle(root).position; } catch (e) {}
+            if ((pos === 'fixed' || pos === 'absolute') && r.width > innerWidth * 0.5 && r.height > innerHeight * 0.3) {
+              found = root;
+              break;
+            }
+          }
+        }
+        if (found) adHide(found);
+      }
+    }
+
+    // 可跳过广告：自动点击“跳过广告/关闭广告/跳过片头”等按钮
+    var SKIP_TEXT = /^(跳过广告|关闭广告|跳过片头|跳过|关闭|skip ad|skip)$/i;
+    function adText(el, pseudo) {
+      var s = '';
+      try { s = pseudo ? getComputedStyle(el, '::before').content : (el.textContent || ''); } catch (e) {}
+      s = (s || '').replace(/^["']|["']$/g, '').trim();
+      return s;
+    }
+    function adClickSkips() {
+      var els = document.querySelectorAll('a,span,div,button,i,em');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.__vbAdClicked || el.childElementCount > 0) continue;
+        var t = adText(el, false);
+        var pt = adText(el, true);
+        var word = SKIP_TEXT.test(t) ? t : (SKIP_TEXT.test(pt) ? pt : '');
+        if (!word) continue;
+        var ok = /广告|skip/i.test(word);
+        var p = el;
+        for (var d = 0; d < 5 && p && !ok; d++, p = p.parentElement) {
+          if (/(^|[\s_-])(ad|ads|advert|skip|close)([\s_-]|$)/i.test(adCls(p))) ok = true;
+          var ptxt = p.textContent || '';
+          if (ptxt.indexOf('广告') >= 0 && ptxt.length < 60) ok = true;
+        }
+        if (!ok || !adVisible(el)) continue;
+        el.__vbAdClicked = true;
+        try { el.click(); } catch (e) {}
+      }
+    }
+
+    function adRun() {
+      try {
+        adInjectCss();
+        adHideFeeds();
+        adRemoveCarouselAds();
+        adHideSplash();
+        adClickSkips();
+      } catch (e) {}
+    }
+
+    adInjectCss();
+    adRun();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', adRun);
+    }
+    // 开屏广告通常 1~3 秒内出现，前 20 秒每 500ms 检查一次
+    var ticks = 0;
+    var adFast = setInterval(function () {
+      adRun();
+      if (++ticks >= 40) clearInterval(adFast);
+    }, 500);
+    // 之后每 3 秒兜底（信息流滚动加载、前贴片跳过按钮稍后出现）
+    setInterval(adRun, 3000);
+    try {
+      var adPending = false;
+      var adObserver = new MutationObserver(function (muts) {
+        // 弹幕/播放器内部的高频 DOM 变化不触发全量扫描
+        for (var i = 0; i < muts.length; i++) {
+          var t = muts[i].target;
+          if (t && t.closest && t.closest('video,[class*="danmu"],[class*="barrage"],[class*="bullet"],[class*="subtitle"],[class*="player"]')) return;
+        }
+        if (adPending) return;
+        adPending = true;
+        setTimeout(function () { adPending = false; adRun(); }, 300);
+      });
+      if (document.documentElement) {
+        adObserver.observe(document.documentElement, { childList: true, subtree: true });
+      } else {
+        document.addEventListener('DOMContentLoaded', function () {
+          adObserver.observe(document.documentElement, { childList: true, subtree: true });
+        });
+      }
+    } catch (e) {}
+  }
+  try { vbAdStart(); } catch (e) {}
 
   document.addEventListener('mousemove', function (e) {
     if (e.clientY <= 2) { try { window.ipc.postMessage('bar:show'); } catch (err) {} }
@@ -1126,12 +1632,11 @@ const INIT_SCRIPT: &str = r##"(function () {
   }
   document.addEventListener('mouseover', function (e) {
     var t = e.target;
-    var el = t && t.closest ? t.closest('.card[data-site],.__vbItem[data-icon]') : null;
-    if (el) preconnectSite(el.getAttribute('data-site') || el.getAttribute('data-icon'));
+    var el = t && t.closest ? t.closest('.card[data-site]') : null;
+    if (el) preconnectSite(el.getAttribute('data-site'));
   }, true);
 
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && drawerOpen) { setDrawer(false); e.preventDefault(); e.stopPropagation(); return; }
     if (!e.altKey || e.ctrlKey || e.shiftKey) return;
     var sites = ['https://v.qq.com', 'https://www.iqiyi.com', 'https://www.youku.com', 'https://www.bilibili.com', 'https://www.mgtv.com'];
     if (e.key === 'h' || e.key === 'H') {
@@ -1172,10 +1677,14 @@ fn main() -> anyhow::Result<()> {
         .with_decorations(false)
         .with_inner_size(tao::dpi::PhysicalSize::new(1280, 720))
         .with_maximized(true)
+        // 等所有 WebView 建好再显示，避免启动时白底闪烁
+        .with_visible(false)
         .build(&event_loop)?;
 
     #[cfg(windows)]
     set_window_icon(&window);
+    #[cfg(windows)]
+    set_dark_window_background(&window);
 
     let mut browser_args = String::from(
         "--autoplay-policy=no-user-gesture-required \
@@ -1194,6 +1703,7 @@ fn main() -> anyhow::Result<()> {
     let bar_proxy = event_loop.create_proxy();
     let fs_proxy = event_loop.create_proxy();
     let update_proxy = event_loop.create_proxy();
+    let menu_proxy = event_loop.create_proxy();
 
     let size = window.inner_size();
     let scale = window.scale_factor();
@@ -1204,13 +1714,15 @@ fn main() -> anyhow::Result<()> {
 
     // 图标：先用本地缓存渲染，后台线程启动后异步刷新（有变化会回推界面）
     let mut icons = icons::load_all();
+    let mut settings = load_settings();
     let init_script = INIT_SCRIPT
         .replace("__VB_VERSION__", update::VERSION)
-        .replace("__VB_ICON_MAP__", &icons::json(&icons));
+        .replace("__VB_ICON_MAP__", &icons::json(&icons))
+        .replace("__VB_TILE__", &TILE_SIZE.to_string())
+        .replace("__VB_ICON__", &TILE_ICON.to_string())
+        .replace("__VB_ADBLOCK__", if settings.adblock { "true" } else { "false" });
 
     let active = Arc::new(AtomicU8::new(WEBVIEW_MAIN));
-
-    let mut settings = load_settings();
     let last_site = load_last_site();
     let last_url = load_last_url();
     let start_target = match settings.startup {
@@ -1218,7 +1730,10 @@ fn main() -> anyhow::Result<()> {
         StartupMode::LastSite => last_site.clone(),
         StartupMode::LastVideo => last_url.clone().or_else(|| last_site.clone()),
     };
-    let content_builder = WebViewBuilder::new_with_web_context(&mut context);
+    // 深色默认背景，避免 WebView2 surface 在首帧前闪白
+    const DARK_BG: (u8, u8, u8, u8) = (15, 19, 27, 255);
+    let content_builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_background_color(DARK_BG);
     let content_builder = match start_target.as_deref() {
         Some(url) => content_builder.with_url(url),
         None => content_builder.with_html(launcher_html(&icons)),
@@ -1259,6 +1774,8 @@ fn main() -> anyhow::Result<()> {
                     let _ = content_proxy.send_event(UserEvent::SetStartup(v.to_string()));
                 } else if let Some(v) = msg.strip_prefix("settings:preload:") {
                     let _ = content_proxy.send_event(UserEvent::SetPreload(v == "1"));
+                } else if let Some(v) = msg.strip_prefix("settings:adblock:") {
+                    let _ = content_proxy.send_event(UserEvent::SetAdblock(v == "1"));
                 }
             }
         })
@@ -1275,8 +1792,50 @@ fn main() -> anyhow::Result<()> {
         .with_additional_browser_args(browser_args.clone())
         .build_as_child(&window)?;
 
+    // 左侧菜单：先于 bar 创建，保证标题栏叠在它上面
+    let menu = WebViewBuilder::new_with_web_context(&mut context)
+        .with_background_color(DARK_BG)
+        .with_html(
+            MENU_HTML
+                .replace("__VB_MENU_ICON_MAP__", &icons::json(&icons))
+                .replace("__VB_VERSION__", update::VERSION)
+                .replace("__VB_TILE__", &TILE_SIZE.to_string())
+                .replace("__VB_ICON__", &TILE_ICON.to_string())
+                .replace(
+                    "__VB_COMPACT__",
+                    if settings.compact { "compact" } else { "" },
+                ),
+        )
+        .with_bounds(rect(0.0, BAR_HEIGHT, menu_width(settings.compact), h - BAR_HEIGHT))
+        .with_visible(false)
+        .with_focused(false)
+        .with_ipc_handler(move |req| {
+            let msg = req.body().trim().to_string();
+            if let Some(url) = msg.strip_prefix("nav:") {
+                let _ = menu_proxy.send_event(UserEvent::Navigate(url.to_string()));
+            } else if msg == "home" {
+                let _ = menu_proxy.send_event(UserEvent::Home);
+            } else if msg == "settings:open" {
+                let _ = menu_proxy.send_event(UserEvent::OpenSettings);
+            } else if msg == "update:check" {
+                let _ = menu_proxy.send_event(UserEvent::CheckUpdate);
+            } else if msg == "menu:enter" {
+                let _ = menu_proxy.send_event(UserEvent::MenuEnter);
+            } else if msg == "menu:leave" {
+                let _ = menu_proxy.send_event(UserEvent::MenuLeave);
+            } else if msg == "menu:toggle-layout" {
+                let _ = menu_proxy.send_event(UserEvent::MenuToggleLayout);
+            }
+        })
+        .with_additional_browser_args(browser_args.clone())
+        .build_as_child(&window)?;
+
     let bar = WebViewBuilder::new_with_web_context(&mut context)
-        .with_html(BAR_HTML)
+        .with_background_color(DARK_BG)
+        .with_html(BAR_HTML.replace(
+            "__VB_MENU_W__",
+            &menu_width(settings.compact).to_string(),
+        ))
         .with_bounds(rect(0.0, 0.0, w, BAR_HEIGHT))
         .with_focused(false)
         .with_ipc_handler(move |req| {
@@ -1287,8 +1846,10 @@ fn main() -> anyhow::Result<()> {
                 "win:fullscreen" => Some(UserEvent::ToggleImmersive),
                 "win:maximize" => Some(UserEvent::ToggleMaximize),
                 "win:drag" => Some(UserEvent::DragWindow),
-                "drawer:show" => Some(UserEvent::DrawerShow),
-                "drawer:toggle" => Some(UserEvent::DrawerToggle),
+                "menu:hover" => Some(UserEvent::MenuHover),
+                "menu:click" => Some(UserEvent::MenuClick),
+                "menu:zone" => Some(UserEvent::MenuZone),
+                "menu:zone-leave" => Some(UserEvent::MenuZoneLeave),
                 "bar:hide" => Some(UserEvent::BarHide),
                 "home" => Some(UserEvent::Home),
                 "update:check" => Some(UserEvent::CheckUpdate),
@@ -1314,6 +1875,7 @@ fn main() -> anyhow::Result<()> {
         *PRELOAD_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
         let preload_init = format!("{}\n{}", init_script, PRELOAD_MUTE_JS);
         let preload_view = WebViewBuilder::new_with_web_context(&mut context)
+            .with_background_color(DARK_BG)
             .with_url(site.clone())
             .with_bounds(rect(0.0, BAR_HEIGHT, w, h - BAR_HEIGHT))
             .with_visible(false)
@@ -1352,6 +1914,8 @@ fn main() -> anyhow::Result<()> {
                         let _ = content_proxy.send_event(UserEvent::SetStartup(v.to_string()));
                     } else if let Some(v) = msg.strip_prefix("settings:preload:") {
                         let _ = content_proxy.send_event(UserEvent::SetPreload(v == "1"));
+                    } else if let Some(v) = msg.strip_prefix("settings:adblock:") {
+                        let _ = content_proxy.send_event(UserEvent::SetAdblock(v == "1"));
                     }
                 }
             })
@@ -1387,15 +1951,34 @@ fn main() -> anyhow::Result<()> {
     let mut immersive_pref = settings.immersive;
     let mut site_fs = false;
     let mut bar_shown = !immersive_pref;
+    let mut compact = settings.compact;
+    // 上次是点击固定的占位菜单：启动时直接按占位状态打开
+    let mut menu_present = if settings.docked {
+        MenuPresent::Docked
+    } else {
+        MenuPresent::Hidden
+    };
+    let mut menu_click_mode = settings.docked;
+    let mut menu_in_bar = false;
+    let mut menu_in_menu = false;
+    let hide_proxy = event_loop.create_proxy();
 
     apply_mode(
         &window,
         &content,
         &bar,
+        &menu,
         immersive_pref,
         &mut bar_shown,
+        compact,
+        menu_present != MenuPresent::Hidden,
+        menu_present == MenuPresent::Docked,
     );
+    if menu_present != MenuPresent::Hidden {
+        menu_set_active_site(&menu, &content.url().unwrap_or_default());
+    }
     update_max_button(&bar, window.is_maximized());
+    window.set_visible(true);
     let _ = content.focus();
 
     update::cleanup_stale();
@@ -1444,8 +2027,12 @@ fn main() -> anyhow::Result<()> {
                         &window,
                         &content,
                         &bar,
+                        &menu,
                         immersive_pref || site_fs,
                         bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
                 }
                 update_max_button(&bar, window.is_maximized());
@@ -1470,8 +2057,12 @@ fn main() -> anyhow::Result<()> {
                                 &window,
                                 &content,
                                 &bar,
+                                &menu,
                                 immersive_pref || site_fs,
                                 bar_shown,
+                                compact,
+                                menu_present != MenuPresent::Hidden,
+                                menu_present == MenuPresent::Docked,
                             );
                             let _ = content.focus();
                             let stored = PRELOAD_TITLE
@@ -1486,10 +2077,40 @@ fn main() -> anyhow::Result<()> {
                         let _ = content.load_url(&url);
                         let _ = content.focus();
                     }
+                    menu_set_active_site(&menu, &url);
+                    if menu_present == MenuPresent::Hover {
+                        menu_present = MenuPresent::Hidden;
+                        update_bounds(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            immersive_pref || site_fs,
+                            bar_shown,
+                            compact,
+                            false,
+                            false,
+                        );
+                    }
                 }
                 UserEvent::Home => {
                     let _ = content.load_html(&launcher_html(&icons));
                     let _ = content.focus();
+                    menu_set_active_site(&menu, "");
+                    if menu_present == MenuPresent::Hover {
+                        menu_present = MenuPresent::Hidden;
+                        update_bounds(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            immersive_pref || site_fs,
+                            bar_shown,
+                            compact,
+                            false,
+                            false,
+                        );
+                    }
                 }
                 UserEvent::Fullscreen(on) => {
                     site_fs = on;
@@ -1497,8 +2118,12 @@ fn main() -> anyhow::Result<()> {
                         &window,
                         &content,
                         &bar,
+                        &menu,
                         immersive_pref || site_fs,
                         &mut bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
                 }
                 UserEvent::ToggleImmersive => {
@@ -1513,8 +2138,12 @@ fn main() -> anyhow::Result<()> {
                         &window,
                         &content,
                         &bar,
+                        &menu,
                         immersive_pref,
                         &mut bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
                     let _ = content.focus();
                 }
@@ -1539,7 +2168,17 @@ fn main() -> anyhow::Result<()> {
                         immersive_pref = false;
                         settings.immersive = false;
                         save_settings(&settings);
-                        apply_mode(&window, &content, &bar, false, &mut bar_shown);
+                        apply_mode(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            false,
+                            &mut bar_shown,
+                            compact,
+                            menu_present != MenuPresent::Hidden,
+                            menu_present == MenuPresent::Docked,
+                        );
                     } else if window.is_maximized() {
                         let (x, y, w, h) = restore_rect(&window);
                         #[cfg(windows)]
@@ -1560,15 +2199,15 @@ fn main() -> anyhow::Result<()> {
                 UserEvent::DragWindow => {
                     if !(immersive_pref || site_fs) {
                         if window.is_maximized() {
+                            // 只有真正拖动超过阈值才还原；单击标题栏保持最大化
                             let (x, y, w, h) = restore_rect(&window);
                             #[cfg(windows)]
-                            {
-                                set_window_placement(&window, false, Some((x, y, w, h)));
-                                drag_window_impl(&window, 150);
-                            }
+                            drag_restore_impl(&window, (x, y, w, h));
                             #[cfg(not(windows))]
-                            window.set_maximized(false);
-                            update_max_button(&bar, false);
+                            {
+                                window.set_maximized(false);
+                                update_max_button(&bar, false);
+                            }
                         } else {
                             #[cfg(windows)]
                             drag_window_impl(&window, 0);
@@ -1577,35 +2216,145 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                UserEvent::DrawerShow => {
-                    push_icons(&content, &icons);
-                    let _ = content.evaluate_script(
-                        "window.__vbDrawerShow&&window.__vbDrawerShow(true)",
-                    );
-                    let _ = content.focus();
+                UserEvent::MenuHover => {
+                    // 点击模式未解除时，悬停一律不生效
+                    if !menu_click_mode && menu_present == MenuPresent::Hidden {
+                        menu_present = MenuPresent::Hover;
+                        menu_in_bar = true;
+                        menu_in_menu = false;
+                        if settings.docked {
+                            settings.docked = false;
+                            save_settings(&settings);
+                        }
+                        update_bounds(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            immersive_pref || site_fs,
+                            bar_shown,
+                            compact,
+                            true,
+                            false,
+                        );
+                        menu_set_active_site(&menu, &content.url().unwrap_or_default());
+                        let _ = content.focus();
+                    }
                 }
-                UserEvent::DrawerToggle => {
-                    push_icons(&content, &icons);
-                    let _ = content.evaluate_script(
-                        "window.__vbDrawerToggle&&window.__vbDrawerToggle()",
+                UserEvent::MenuClick => {
+                    if menu_present == MenuPresent::Docked {
+                        menu_present = MenuPresent::Hidden;
+                        menu_click_mode = false;
+                    } else {
+                        menu_present = MenuPresent::Docked;
+                        menu_click_mode = true;
+                    }
+                    menu_in_bar = true;
+                    settings.docked = menu_present == MenuPresent::Docked;
+                    save_settings(&settings);
+                    update_bounds(
+                        &window,
+                        &content,
+                        &bar,
+                        &menu,
+                        immersive_pref || site_fs,
+                        bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
-                    let _ = content.focus();
+                    menu_set_active_site(&menu, &content.url().unwrap_or_default());
+                }
+                UserEvent::MenuZone => {
+                    menu_in_bar = true;
+                }
+                UserEvent::MenuZoneLeave => {
+                    menu_in_bar = false;
+                    let p = hide_proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                        let _ = p.send_event(UserEvent::MenuHideIdle);
+                    });
+                }
+                UserEvent::MenuEnter => {
+                    menu_in_menu = true;
+                }
+                UserEvent::MenuLeave => {
+                    menu_in_menu = false;
+                    let p = hide_proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                        let _ = p.send_event(UserEvent::MenuHideIdle);
+                    });
+                }
+                UserEvent::MenuHideIdle => {
+                    if menu_present == MenuPresent::Hover
+                        && !menu_click_mode
+                        && !menu_in_bar
+                        && !menu_in_menu
+                    {
+                        menu_present = MenuPresent::Hidden;
+                        update_bounds(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            immersive_pref || site_fs,
+                            bar_shown,
+                            compact,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                UserEvent::MenuToggleLayout => {
+                    compact = !compact;
+                    settings.compact = compact;
+                    save_settings(&settings);
+                    let _ = menu.evaluate_script(&format!(
+                        "window.__vbSetCompact&&window.__vbSetCompact({})",
+                        compact
+                    ));
+                    let _ = bar.evaluate_script(&format!(
+                        "window.__vbSetMenuWidth&&window.__vbSetMenuWidth({})",
+                        menu_width(compact)
+                    ));
+                    update_bounds(
+                        &window,
+                        &content,
+                        &bar,
+                        &menu,
+                        immersive_pref || site_fs,
+                        bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
+                    );
                 }
                 UserEvent::BarShow => {
                     show_bar(
                         &window,
                         &content,
                         &bar,
+                        &menu,
                         immersive_pref || site_fs,
                         &mut bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
                 }
                 UserEvent::BarHide => {
                     hide_bar(
+                        &window,
                         &content,
                         &bar,
+                        &menu,
                         immersive_pref || site_fs,
                         &mut bar_shown,
+                        compact,
+                        menu_present != MenuPresent::Hidden,
+                        menu_present == MenuPresent::Docked,
                     );
                 }
                 UserEvent::Title(title) => {
@@ -1617,20 +2366,20 @@ fn main() -> anyhow::Result<()> {
                         "window.__vbSetTitle&&window.__vbSetTitle({:?})",
                         short
                     ));
-                    let offset = if (immersive_pref || site_fs) && bar_shown {
-                        BAR_HEIGHT
-                    } else {
-                        0.0
-                    };
-                    let _ = content.evaluate_script(&format!(
-                        "window.__vbSetBarOverlay&&window.__vbSetBarOverlay({})",
-                        offset
-                    ));
                 }
                 UserEvent::CheckUpdate => {
-                    update::start_check(update_proxy.clone(), true);
+                    // 已在检查时不会再发 UpdateReady，立即收回转圈，避免动画常驻
+                    if !update::start_check(update_proxy.clone(), true) {
+                        let _ = menu.evaluate_script(
+                            "window.__vbUpdateDone&&window.__vbUpdateDone()",
+                        );
+                    }
                 }
                 UserEvent::UpdateReady(res) => {
+                    // 先收起更新文字后的转圈，再根据结果显示提示
+                    let _ = menu.evaluate_script(
+                        "window.__vbUpdateDone&&window.__vbUpdateDone()",
+                    );
                     // 用户确认升级并成功启动助手后退出主程序，让安装器接管
                     if update::handle_result(res) {
                         *control_flow = ControlFlow::Exit;
@@ -1639,10 +2388,26 @@ fn main() -> anyhow::Result<()> {
                 UserEvent::IconsUpdated(map) => {
                     icons = map;
                     push_icons(&content, &icons);
+                    push_menu_icons(&menu, &icons);
                 }
                 UserEvent::OpenSettings => {
                     let _ = content.load_html(&settings_html(&settings));
                     let _ = content.focus();
+                    menu_set_active_site(&menu, "");
+                    if menu_present == MenuPresent::Hover {
+                        menu_present = MenuPresent::Hidden;
+                        update_bounds(
+                            &window,
+                            &content,
+                            &bar,
+                            &menu,
+                            immersive_pref || site_fs,
+                            bar_shown,
+                            compact,
+                            false,
+                            false,
+                        );
+                    }
                 }
                 UserEvent::SetStartup(v) => {
                     if let Some(mode) = StartupMode::parse(&v) {
@@ -1652,6 +2417,10 @@ fn main() -> anyhow::Result<()> {
                 }
                 UserEvent::SetPreload(on) => {
                     settings.preload_last = on;
+                    save_settings(&settings);
+                }
+                UserEvent::SetAdblock(on) => {
+                    settings.adblock = on;
                     save_settings(&settings);
                 }
             },

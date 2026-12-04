@@ -26,6 +26,9 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -79,18 +82,20 @@ pub fn start_startup_check(proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
-pub fn start_check(proxy: EventLoopProxy<UserEvent>, manual: bool) {
+/// 返回 false 表示已有一轮检查在进行（不会再有 UpdateReady 送到）。
+pub fn start_check(proxy: EventLoopProxy<UserEvent>, manual: bool) -> bool {
     if CHECKING.swap(true, Ordering::SeqCst) {
         if manual {
             unsafe { msg_box("正在检查更新，请稍候…"); }
         }
-        return;
+        return false;
     }
     std::thread::spawn(move || {
         let res = check(manual);
         CHECKING.store(false, Ordering::SeqCst);
         let _ = proxy.send_event(UserEvent::UpdateReady(res));
     });
+    true
 }
 
 /// 命令行诊断模式（无界面）：结果写 update.log，退出码 0=最新 3=有更新 4=失败
@@ -794,6 +799,107 @@ fn http_get_text(url: &str) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "GitHub 响应不是 UTF-8".into())
 }
 
+// WinHTTP 的 DEFAULT_PROXY 只认 `netsh winhttp` 的机器级代理，不认 Clash 等工具
+// 写在 WinINET（Internet 选项）里的代理。GitHub 的 release 资产域名直连会被重置，
+// 所以这里显式读取环境变量 / WinINET 配置，作为 NAMED_PROXY 传给 WinHTTP。
+fn system_proxy() -> Option<(String, String)> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Some(p) = normalize_proxy(&v) {
+                return Some((p, "127.0.0.1;localhost;<local>".into()));
+            }
+        }
+    }
+    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    if reg_dword(HKEY_CURRENT_USER, KEY, "ProxyEnable").unwrap_or(0) != 1 {
+        return None;
+    }
+    let p = normalize_proxy(&reg_sz(HKEY_CURRENT_USER, KEY, "ProxyServer")?)?;
+    let mut bypass = String::from("127.0.0.1;localhost;<local>");
+    if let Some(ov) = reg_sz(HKEY_CURRENT_USER, KEY, "ProxyOverride") {
+        for item in ov.split(';') {
+            let item = item.trim();
+            if !item.is_empty() && !bypass.split(';').any(|b| b.eq_ignore_ascii_case(item)) {
+                bypass.push(';');
+                bypass.push_str(item);
+            }
+        }
+    }
+    Some((p, bypass))
+}
+
+/// 支持 `http://host:port`、`host:port`、`http=host:port;https=host:port` 等写法。
+fn normalize_proxy(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.contains('=') {
+        let mut http = None;
+        for part in v.split(';') {
+            let mut kv = part.splitn(2, '=');
+            let (k, val) = (kv.next()?.trim(), kv.next()?.trim());
+            if k.eq_ignore_ascii_case("https") && !val.is_empty() {
+                return Some(strip_scheme(val));
+            }
+            if k.eq_ignore_ascii_case("http") && !val.is_empty() {
+                http = Some(strip_scheme(val));
+            }
+        }
+        return http;
+    }
+    Some(strip_scheme(v))
+}
+
+fn strip_scheme(v: &str) -> String {
+    v.trim().trim_end_matches('/')
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .to_string()
+}
+
+fn reg_dword(root: windows_sys::Win32::System::Registry::HKEY, sub: &str, name: &str) -> Option<u32> {
+    let sub_w = wide(sub);
+    let name_w = wide(name);
+    let mut v: u32 = 0;
+    let mut cb: u32 = 4;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            sub_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut v as *mut u32 as *mut _,
+            &mut cb,
+        )
+    };
+    (r == 0).then_some(v)
+}
+
+fn reg_sz(root: windows_sys::Win32::System::Registry::HKEY, sub: &str, name: &str) -> Option<String> {
+    let sub_w = wide(sub);
+    let name_w = wide(name);
+    let mut buf = vec![0u16; 1024];
+    let mut cb: u32 = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            sub_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut cb,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
 fn http_request(
     url: &str,
     api: bool,
@@ -806,11 +912,21 @@ fn http_request(
 
     unsafe {
         let agent = wide(&format!("VideoBox/{}", VERSION));
+        let proxy = system_proxy();
+        let proxy_w = proxy.as_ref().map(|(p, _)| wide(p));
+        let bypass_w = proxy.as_ref().map(|(_, b)| wide(b));
+        if let Some((p, _)) = &proxy {
+            log(&format!("http: using proxy {p}"));
+        }
         let session = WinHttpOpen(
             agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
+            if proxy.is_some() {
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY
+            },
+            proxy_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+            bypass_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
             0,
         );
         if session.is_null() {
