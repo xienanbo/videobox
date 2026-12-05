@@ -1,0 +1,131 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#0f131b; color:#e8ecf3;
+    font:13px "Segoe UI","Microsoft YaHei UI",sans-serif; user-select:none; }
+  body { display:flex; flex-direction:column; padding:10px 0; border-right:1px solid rgba(255,255,255,.08);
+    overflow-y:auto; overflow-x:hidden; }
+  .sp { flex:1 1 auto; min-height:8px; }
+  .item { height:40px; border-radius:10px; display:flex; align-items:center; flex:none; overflow:hidden;
+    cursor:pointer; margin:0 8px 6px 8px; padding-left:7px; gap:10px; }
+  .item:hover { background:rgba(255,255,255,.08); }
+  .item.active { background:rgba(255,255,255,.09); }
+  .logo { width:__VB_TILE__px; height:__VB_TILE__px; border-radius:7px; color:#fff; font-size:12px; font-weight:700;
+    display:flex; align-items:center; justify-content:center; overflow:hidden; flex:none; }
+  .logo img { width:100%; height:100%; object-fit:contain; display:block; }
+  .logo svg { width:__VB_ICON__px; height:__VB_ICON__px; display:block; }
+  .label { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  /* 精简布局：只留 logo；行宽 40 居中，图标列和完整布局保持同一位置 */
+  body.compact .item { width:40px; margin:0 auto 6px auto; padding-left:0; justify-content:center; }
+  body.compact .label { display:none; }
+  .bottom { flex:none; }
+  .version-row { height:32px; margin:0 8px 6px 8px; display:flex; align-items:center; gap:10px;
+    font-size:11px; color:#66718a; position:relative; }
+  /* 悬停「收起」时按菜单项同款整行高亮（232×40），行本身仍保持 32 高 */
+  .version-row::before { content:''; position:absolute; left:0; right:0; top:-4px; height:40px;
+    border-radius:10px; background:rgba(255,255,255,.08); opacity:0; pointer-events:none; }
+  .version-row.hot::before { opacity:1; }
+  .version-row > * { position:relative; z-index:1; }
+  body.compact .version-row { display:none; }
+  .ver { white-space:nowrap; flex:none; }
+  #update { font-size:11px; line-height:16px; color:#7d889b; cursor:pointer; padding:2px 4px;
+    border-radius:4px; display:inline-flex; align-items:center; white-space:nowrap; flex:none; }
+  #update:hover { color:#cfd7e4; }
+  .spin { width:11px; height:11px; margin-left:6px; border:1.5px solid rgba(255,255,255,.22);
+    border-top-color:#22d3ee; border-radius:50%; display:none; animation:spin .7s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .toggle { width:40px; height:40px; border-radius:10px; display:flex; align-items:center; justify-content:center;
+    flex:none; cursor:pointer; color:#c9d3e3; }
+  .toggle:hover { background:rgba(255,255,255,.08); }
+  .version-row .toggle:hover { background:transparent; }
+  .toggle svg { width:__VB_ICON__px; height:__VB_ICON__px; display:block; }
+  .compact-only { display:none; margin:0 auto 6px auto; }
+  body.compact .compact-only { display:flex; }
+  /* 精简布局的展开按钮与完整布局的收起按钮垂直对齐 */
+  #expand { position:relative; top:4px; }
+</style></head><body class="__VB_COMPACT__">
+  <div class="item" data-url="home" data-site="" title="首页"><span class="logo" style="background:#2b3345"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.2 12 3l9 7.2"/><path d="M5.2 9.2V21h13.6V9.2"/><path d="M9.6 21v-5.6h4.8V21"/></svg></span><span class="label">首页</span></div>
+__VB_SITE_ITEMS__
+  <div class="sp"></div>
+  <div class="item" data-url="settings:open" title="设置"><span class="logo" style="background:#2b3345"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span class="label">设置</span></div>
+  <div class="bottom">
+    <div class="version-row">
+      <span class="toggle" id="collapse" title="收起为图标栏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></span>
+      <span class="ver">VideoBox v__VB_VERSION__</span>
+      <span id="update" title="检查更新">检查更新<span class="spin" id="spin"></span></span>
+    </div>
+    <div class="toggle compact-only" id="expand" title="展开菜单"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></div>
+  </div>
+<script>
+  var menuIcons = __VB_MENU_ICON_MAP__ || {};
+  function applyMenuIcons(map) {
+    menuIcons = map || menuIcons || {};
+    var els = document.querySelectorAll('.logo[data-icon]');
+    for (var i = 0; i < els.length; i++) {
+      var key = els[i].getAttribute('data-icon');
+      var src = menuIcons[key];
+      if (!src || els[i].querySelector('img')) continue;
+      els[i].style.background = 'transparent';
+      els[i].textContent = '';
+      var img = document.createElement('img');
+      img.src = src; img.alt = '';
+      els[i].appendChild(img);
+    }
+  }
+  window.__vbSetMenuIcons = applyMenuIcons;
+  window.__vbSetCompact = function (on) { document.body.classList.toggle('compact', !!on); };
+  // active 为 'home' 时高亮首页，为空时全部不高亮，否则按站点 key 高亮
+  window.__vbSetActiveSite = function (active) {
+    var items = document.querySelectorAll('.item[data-url]');
+    for (var i = 0; i < items.length; i++) {
+      var key = items[i].getAttribute('data-site');
+      var on = active === 'home' ? key === '' : (!!active && key === active);
+      items[i].classList.toggle('active', on);
+    }
+  };
+  applyMenuIcons(menuIcons);
+  function vbIpc(m) { try { window.ipc.postMessage(m); } catch (e) {} }
+  document.addEventListener('mouseenter', function () { vbIpc('menu:enter'); });
+  document.addEventListener('mouseleave', function () { vbIpc('menu:leave'); });
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('#collapse, #expand')) { vbIpc('menu:toggle-layout'); return; }
+    var upd = t.closest('#update');
+    if (upd) {
+      if (upd.style.pointerEvents === 'none') return;
+      var spin = document.getElementById('spin');
+      if (spin) spin.style.display = 'inline-block';
+      upd.style.pointerEvents = 'none';
+      vbIpc('update:check');
+      return;
+    }
+    var el = t.closest('.item[data-url]');
+    if (!el) return;
+    var u = el.getAttribute('data-url');
+    if (u === 'home' || u === 'settings:open') vbIpc(u);
+    else vbIpc('nav:' + u);
+  });
+  (function () {
+    var col = document.getElementById('collapse');
+    var row = col && col.closest ? col.closest('.version-row') : null;
+    if (col && row) {
+      col.addEventListener('mouseenter', function () { row.classList.add('hot'); });
+      col.addEventListener('mouseleave', function () { row.classList.remove('hot'); });
+    }
+  })();
+  window.__vbUpdateDone = function () {
+    var spin = document.getElementById('spin');
+    if (spin) spin.style.display = 'none';
+    var upd = document.getElementById('update');
+    if (upd) upd.style.pointerEvents = '';
+  };
+  document.addEventListener('keydown', function (e) {
+    if (!e.altKey) return;
+    var sites = __VB_SITES_JSON__;
+    var n = +e.key;
+    if (n >= 1 && n <= sites.length) { vbIpc('nav:' + sites[n - 1].home); e.preventDefault(); }
+    if (e.key === 'h' || e.key === 'H') { vbIpc('home'); e.preventDefault(); }
+  });
+</script>
+</body></html>

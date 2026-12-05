@@ -1,0 +1,111 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#0f131b; color:#e8ecf3;
+    font:13px "Segoe UI","Microsoft YaHei UI",sans-serif; user-select:none; }
+  .bar { height:100%; display:flex; align-items:center; gap:6px; padding:0 10px;
+    border-bottom:1px solid rgba(255,255,255,.06); }
+  .btn { width:30px; height:30px; border-radius:8px; display:flex; align-items:center;
+    justify-content:center; background:transparent; border:0; color:#c9d3e3;
+    font-size:15px; cursor:pointer; flex:none; padding:0; }
+  .btn:hover { background:rgba(255,255,255,.08); color:#fff; }
+  #menu { font-size:17px; }
+  .logo { width:22px; height:22px; border-radius:6px; flex:none; margin-left:2px;
+    background:linear-gradient(135deg,#22d3ee,#8b5cf6); position:relative; }
+  .logo:after { content:""; position:absolute; left:7.85px; top:5px;
+    border-left:8px solid #fff; border-top:6px solid transparent; border-bottom:6px solid transparent; }
+  .title { font-weight:600; color:#dfe6f2; margin-left:4px; max-width:58vw;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .spacer { flex:1; }
+  #fs.fs-on { color:#22d3ee; }
+  /* 窗口按钮：贴齐右上角、直角、46px 宽、Segoe Fluent 图标，尽量贴近系统原生标题栏 */
+  .caps { display:flex; align-self:stretch; flex:none; margin-right:-10px; }
+  .cap { width:46px; height:100%; margin:0; padding:0; border:0; border-radius:0;
+    background:transparent; color:#fff; flex:none; cursor:default;
+    font-family:"Segoe Fluent Icons","Segoe MDL2 Assets"; font-size:10px; line-height:1;
+    display:flex; align-items:center; justify-content:center;
+    -webkit-appearance:none; appearance:none; }
+  .cap:hover { background:rgba(255,255,255,.0605); }
+  .cap:active { background:rgba(255,255,255,.0419); }
+  .cap.close:hover { background:#c42b1c; }
+  .cap.close:active { background:#b22a1b; }
+  body.inactive .cap { color:#9aa0a8; }
+  body.inactive .title { color:#8b93a1; }
+</style></head><body>
+<div class="bar" id="bar">
+  <button class="btn" id="menu" title="切换站点">&#9776;</button>
+  <div class="logo"></div>
+  <div class="title" id="title">VideoBox</div>
+  <div class="spacer"></div>
+  <button class="btn" id="fs" title="全屏">&#9974;</button>
+  <div class="caps">
+    <button class="cap" id="min" title="最小化" aria-label="最小化">&#xE921;</button>
+    <button class="cap" id="max" title="最大化" aria-label="最大化">&#xE922;</button>
+    <button class="cap close" id="close" title="关闭" aria-label="关闭">&#xE8BB;</button>
+  </div>
+</div>
+<script>
+  var vbIpc = function (m) { try { window.ipc.postMessage(m); } catch (e) {} };
+  // 悬停 = 悬浮菜单；点击 = 固定占位菜单（点击模式下悬停不生效，由 Rust 侧判定）
+  document.getElementById('menu').addEventListener('mouseenter', function () { vbIpc('menu:hover'); });
+  document.getElementById('menu').addEventListener('click', function () { vbIpc('menu:click'); });
+  // 菜单宽度的热区：与菜单同宽，从标题栏下沿延伸到菜单面板
+  var MENU_W = __VB_MENU_W__, inZone = false;
+  window.__vbSetMenuWidth = function (w) { if (w) MENU_W = w; };
+  document.addEventListener('mousemove', function (e) {
+    if (e.clientX < MENU_W) {
+      if (!inZone) { inZone = true; vbIpc('menu:zone'); }
+    } else if (inZone) {
+      inZone = false;
+      vbIpc('menu:zone-leave');
+    }
+  });
+  document.getElementById('fs').addEventListener('click', function () { vbIpc('win:fullscreen'); });
+  document.getElementById('min').addEventListener('click', function () { vbIpc('win:min'); });
+  document.getElementById('max').addEventListener('click', function () { vbIpc('win:maximize'); });
+  document.getElementById('close').addEventListener('click', function () { vbIpc('win:close'); });
+  var barEl = document.getElementById('bar');
+  barEl.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    var t = e.target;
+    if (t && t.closest && t.closest('button')) return;
+    vbIpc('win:drag');
+    e.preventDefault();
+  });
+  barEl.addEventListener('dblclick', function (e) {
+    var t = e.target;
+    if (t && t.closest && t.closest('button')) return;
+    vbIpc('win:maximize');
+  });
+  window.__vbSetFullscreen = function (on) {
+    document.getElementById('fs').classList.toggle('fs-on', !!on);
+  };
+  window.__vbSetTitle = function (t) {
+    document.getElementById('title').textContent = t || 'VideoBox';
+  };
+  window.__vbSetMaximized = function (on) {
+    var b = document.getElementById('max');
+    b.textContent = on ? '\uE923' : '\uE922';
+    b.title = on ? '还原' : '最大化';
+    b.setAttribute('aria-label', b.title);
+  };
+  window.__vbSetActive = function (on) {
+    document.body.classList.toggle('inactive', !on);
+  };
+  var hideTimer = null;
+  document.body.addEventListener('mouseleave', function () {
+    hideTimer = setTimeout(function () { vbIpc('bar:hide'); }, 600);
+    if (inZone) { inZone = false; vbIpc('menu:zone-leave'); }
+  });
+  document.body.addEventListener('mouseenter', function () {
+    if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (!e.altKey) return;
+    var sites = __VB_SITES_JSON__;
+    var n = +e.key;
+    if (n >= 1 && n <= sites.length) { vbIpc('nav:' + sites[n - 1].home); e.preventDefault(); }
+    if (e.key === 'h' || e.key === 'H') { vbIpc('home'); e.preventDefault(); }
+  });
+</script>
+</body></html>

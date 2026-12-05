@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VideoBox</title>
+<link rel="preconnect" href="https://v.qq.com">
+<link rel="preconnect" href="https://www.iqiyi.com">
+<link rel="preconnect" href="https://www.youku.com">
+<link rel="preconnect" href="https://www.bilibili.com">
+<link rel="preconnect" href="https://www.mgtv.com">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background: radial-gradient(1200px 600px at 50% -10%, #1b2436, #0b0e14 60%);
+         font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; color:#e8ecf3; }
+  .wrap { width: min(860px, 92vw); }
+  h1 { font-size: 22px; font-weight: 600; letter-spacing:.5px; margin: 0 0 6px; }
+  p.sub { margin:0 0 26px; color:#8b96a8; font-size:13px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px; }
+  .card { display:flex; align-items:center; gap:14px; padding:22px; border-radius:16px;
+          background:#151b26; border:1px solid #232c3d; cursor:pointer;
+          transition: transform .12s ease, border-color .12s ease, background .12s ease; }
+  .card:hover { transform: translateY(-2px); background:#1a2231; border-color:#33405a; }
+  .logo { width:44px; height:44px; border-radius:12px; display:flex; align-items:center;
+          justify-content:center; font-weight:700; font-size:15px; color:#fff; flex:none; }
+  .name { font-size:17px; font-weight:600; }
+  .hint { font-size:12px; color:#7d889b; margin-top:3px; }
+  .kbd { margin-top:28px; color:#66718a; font-size:12px; text-align:center; }
+  .kbd b { color:#9aa7bd; font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>VideoBox</h1>
+  <p class="sub">选一个站点开始 · 登录状态会一直保留</p>
+  <div class="grid">
+__VB_SITE_CARDS__
+  </div>
+  <div class="kbd">键盘：<b>Alt+1..5</b> 切站 · <b>Alt+H</b> 回首页 · <b>Alt+←/→</b> 前进后退
+    <a href="#" id="settings" style="color:#4b566b;text-decoration:none;margin-left:16px">设置</a></div>
+</div>
+<script>
+window.__vbIcons = __VB_ICON_MAP__;
+function go(u) { if (window.ipc) window.ipc.postMessage('nav:' + u); }
+document.querySelector('.grid').addEventListener('click', function (e) {
+  var card = e.target && e.target.closest ? e.target.closest('.card[data-home]') : null;
+  if (card) go(card.getAttribute('data-home'));
+});
+var settingsLink = document.getElementById('settings');
+if (settingsLink) settingsLink.addEventListener('click', function (e) {
+  e.preventDefault();
+  if (window.ipc) window.ipc.postMessage('settings:open');
+});
+</script>
+</body>
+</html>
