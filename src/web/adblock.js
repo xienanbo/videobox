@@ -11,6 +11,13 @@
     if (!/^https?:$/.test(location.protocol)) return;
     window.__vbAdRunning = true;
 
+    var HOST = location.hostname.toLowerCase();
+    var IS_IQIYI = /(^|\.)iqiyi\.com$/.test(HOST);
+    var IS_TENCENT = /(^|\.)v\.qq\.com$/.test(HOST);
+    var IS_YOUKU = /(^|\.)youku\.com$/.test(HOST);
+    var IS_MGTV = /(^|\.)mgtv\.com$/.test(HOST);
+    var HAS_PAUSE_AD = IS_IQIYI || IS_TENCENT || IS_YOUKU || IS_MGTV;
+
     function adCls(el) {
       if (!el) return '';
       var c = el.className;
@@ -30,6 +37,17 @@
     function adHide(el) {
       if (!el || el.__vbAdHidden) return;
       el.__vbAdHidden = true;
+      // 藏广告容器时顺手静音里面的短时广告音视频，避免“看不见却在放声音”；
+      // 不暂停它们：站点通常靠广告视频的进度推进倒计时，暂停会卡住广告流程。
+      try {
+        var ms = el.querySelectorAll('video,audio');
+        for (var mi = 0; mi < ms.length; mi++) {
+          var m = ms[mi];
+          if (m.duration && m.duration < 300) {
+            try { m.muted = true; } catch (e) {}
+          }
+        }
+      } catch (e) {}
       try { el.style.setProperty('display', 'none', 'important'); } catch (e) {}
     }
 
@@ -44,6 +62,55 @@
         // 爱奇艺开屏广告：首帧前直接隐藏，避免闪一下
         if (/iqiyi\.com$/i.test(location.hostname)) {
           css += '[class*="adScreen"]{display:none!important}';
+          // 暂停广告：只隐藏广告画面，恢复视频原尺寸；不添加任何自己的遮罩
+          css += '.maxPauseAd-container .ad-clickable{pointer-events:none!important}' +
+            'html.vb-pause-ad .pause-main .pause-background,' +
+            'html.vb-pause-ad .pause-main .main-img,' +
+            'html.vb-pause-ad .pause-main .main-video,' +
+            'html.vb-pause-ad .pause-main .sub-main{visibility:hidden!important;pointer-events:none!important}' +
+            'html.vb-pause-ad .pause-main{pointer-events:none!important}' +
+            'html.vb-pause-ad .iqp-player-videolayer[data-player-hook="videolayer"]{' +
+            'top:0!important;left:0!important;width:100%!important;height:100%!important;' +
+            'border-radius:0!important}';
+        }
+        // 腾讯视频全屏暂停广告：隐藏广告层，视频容器强制铺满，不移位、不缩小
+        if (/v\.qq\.com$/i.test(location.hostname)) {
+          css += '.txp_full_screen_pause-bg,' +
+            '.txp_full_screen_pause-player-mask-btn,' +
+            '.txp_zt_content,.plugin-creative-player,' +
+            'div[data-role="creative-player-full-screen-pause-layer"]{display:none!important}' +
+            'html.vb-pause-ad .txp_full_screen_pause-player-mask,' +
+            'html.vb-pause-ad .txp_videos_container{' +
+            'width:100%!important;height:100%!important;top:0!important;left:0!important}' +
+            'html.vb-pause-ad .txp_videos_container{z-index:0!important}';
+        }
+        // 优酷暂停广告：暂停时插入的大幅广告/推荐浮层，直接把容器压成 0 尺寸，
+        // 同时把被缩小的播放器视频拉回 100%（优酷没有关闭按钮，只能这样还原）
+        if (/youku\.com$/i.test(location.hostname)) {
+          css += '#click-close,.ad-effect,.ad-effect-details,div[class*="ad-effect"],' +
+            'div.ad-button,#youku-pause-resource-container,.advertise-layer,' +
+            '.youku-advertise-layer,.advertise-youku-tips,#youku-pause-container,' +
+            'div.callEnd_box,div.callEnd_fixed_box,div[sourcetype*="Sbanner"],' +
+            '.youku-player-paused-overlay,.youku-player-pause-ad,.p-layer-pause-wrap,' +
+            '.yk-pause-layer,.h5player-paused-content,div[class*="pause-ad"],' +
+            'div[class*="ad-pause"],[class*="pauseAd"],[class*="pause_ad"]{' +
+            'display:none!important;visibility:hidden!important;opacity:0!important;' +
+            'pointer-events:none!important;width:0!important;height:0!important;' +
+            'overflow:hidden!important;z-index:-9999!important}' +
+            '.youku-film-player video,.h5player video,.ykplayer video,#ykPlayer video,' +
+            '#player video,video.h5-ext-layer-video{' +
+            'width:100%!important;height:100%!important;max-width:100%!important;' +
+            'max-height:100%!important;object-fit:contain!important}';
+        }
+        // 芒果TV 暂停广告：广告卡压成 0，暂停快照恢复全屏
+        if (/mgtv\.com$/i.test(location.hostname)) {
+          css += '.as-pause_creative-wrapper{width:0!important;height:0!important;' +
+            'overflow:hidden!important;pointer-events:none!important}' +
+            '.mango-ad-layer{display:none!important}' +
+            '.as-pause-full_snapshot .as-pause-full_resume{display:none!important}' +
+            '.as-pause-full_snapshot.small{transform:none!important;' +
+            'width:100%!important;height:100%!important;top:0!important;left:0!important}' +
+            'html.vb-pause-ad .as-pause-full_snapshot.small{transform:none!important}';
         }
         st.textContent = css;
         root.appendChild(st);
@@ -102,6 +169,162 @@
         if (hit && slot.parentNode) slot.parentNode.removeChild(slot);
       }
     }
+
+    // 爱奇艺顶部轮播 / 信息流里的游戏广告：
+    // 这些卡片的链接统一指向 ads.game.iqiyi.com，标题可能是“无限月灵 / 原始传奇176 / 天尊传奇”等，
+    // 按链接域名整卡隐藏，标题换多少次都能命中。
+    function adRemoveGameAds() {
+      if (!IS_IQIYI) return;
+      var links = document.querySelectorAll(
+        'a[href*="ads.game.iqiyi.com"],a[href*="ads.iqiyi.com"]'
+      );
+      for (var i = 0; i < links.length; i++) {
+        var a = links[i];
+        if (a.__vbAdHidden) continue;
+        // 顶部大图广告：藏整块海报区域（含标题/按钮），不留广告画面
+        var hero = a.closest(
+          '[class*="focusSlide_recomThumbNormal"],[class*="focusSlide_recomThumbMeta"]'
+        );
+        if (hero) {
+          adHide(hero);
+          continue;
+        }
+        // 信息流横卡：藏“图+标题”整行，避免只留半张卡
+        var row = a.closest('[class*="imageTitleInRow"]');
+        if (row) {
+          adHide(row);
+          continue;
+        }
+        // 缩略图轮播：广告直接挂在列表容器下，藏掉这一格
+        var slot = a.closest('[class*="thumbnailItem"],[class*="videoListItem"]');
+        if (slot) {
+          adHide(slot);
+        } else {
+          adHide(a);
+        }
+      }
+      // 带【广告】角标的卡片（角标不一定在 a 上）
+      var marks = document.querySelectorAll('span,div,em,i,b,a');
+      for (var j = 0; j < marks.length; j++) {
+        var el = marks[j];
+        if (el.__vbAdHidden || el.childElementCount > 3) continue;
+        if ((el.textContent || '').trim().indexOf('【广告】') !== 0) continue;
+        var card = el.closest(
+          '[class*="focusSlide_recomThumbNormal"],[class*="focusSlide_recomThumbMeta"],' +
+          '[class*="imageTitleInRow"],[class*="thumbnailItem"],[class*="videoListItem"]'
+        );
+        adHide(card || el);
+      }
+    }
+
+    // ---- 暂停广告：只关掉站点自己的广告层，不注入任何遮罩 ----
+    // 站点在暂停时插入广告/缩小画面；这里在 pause 事件后快速把广告层关掉并恢复原尺寸，
+    // 让画面停在用户暂停的那一帧。
+    var pauseTimer = 0;
+    var pauseVideo = null;
+    var pauseUntil = 0;
+    var pauseTick = 0;
+
+    function pauseAdStop() {
+      if (pauseTimer) {
+        clearInterval(pauseTimer);
+        pauseTimer = 0;
+      }
+      pauseVideo = null;
+      try { document.documentElement.classList.remove('vb-pause-ad'); } catch (e) {}
+    }
+
+    function pauseAdClickClose() {
+      // 只点明确的广告关闭按钮，绝不点“继续播放”
+      var words = /^(关闭广告|关闭此广告|关闭暂停广告|跳过广告)$/;
+      var els = document.querySelectorAll('div,span,button,a,i,em');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.__vbAdClicked || el.childElementCount > 2) continue;
+        var t = '';
+        try { t = (el.textContent || '').trim(); } catch (e) {}
+        if (!words.test(t) || !adVisible(el)) continue;
+        var r = el.getBoundingClientRect();
+        var vr = pauseVideo ? pauseVideo.getBoundingClientRect() : null;
+        if (vr && (r.right < vr.left || r.left > vr.right || r.bottom < vr.top || r.top > vr.bottom)) continue;
+        el.__vbAdClicked = true;
+        try { el.click(); } catch (e) {}
+      }
+    }
+
+    function pauseAdRun() {
+      if (!pauseVideo || Date.now() > pauseUntil) { pauseAdStop(); return; }
+      if (!pauseVideo.paused) { pauseAdStop(); return; }
+      pauseTick++;
+      if (IS_IQIYI) {
+        var ad = document.querySelector('.maxPauseAd-container');
+        if (ad) {
+          // 立刻藏住广告画面并把视频层恢复成播放器大小，再点站点自己的“关闭广告”按钮
+          try { document.documentElement.classList.add('vb-pause-ad'); } catch (e) {}
+          var close = document.querySelector('.pause-max-close-btn');
+          if (close) { try { close.click(); } catch (e) {} }
+        }
+      }
+      if (IS_TENCENT) {
+        var tx = document.querySelector(
+          '.txp_full_screen_pause-bg,.txp_full_screen_pause-player-mask,' +
+          'div[data-role="creative-player-full-screen-pause-layer"]'
+        );
+        if (tx) {
+          try { document.documentElement.classList.add('vb-pause-ad'); } catch (e) {}
+        }
+      }
+      if (IS_MGTV) {
+        var mg = document.querySelector(
+          '.as-pause_creative-wrapper,.mango-ad-layer,.as-pause-full_snapshot.small'
+        );
+        if (mg) {
+          try { document.documentElement.classList.add('vb-pause-ad'); } catch (e) {}
+        }
+      }
+      if (IS_YOUKU) {
+        // 优酷会把 video 缩到 158x84 再盖广告；直接拉回播放器大小
+        try {
+          var vr = pauseVideo.getBoundingClientRect();
+          if (vr.width > 0 && vr.width < 300) {
+            pauseVideo.style.setProperty('width', '100%', 'important');
+            pauseVideo.style.setProperty('height', '100%', 'important');
+            pauseVideo.style.setProperty('object-fit', 'contain', 'important');
+            var vp = pauseVideo.parentElement;
+            if (vp && vp.getBoundingClientRect().width < 300) {
+              vp.style.setProperty('width', '100%', 'important');
+              vp.style.setProperty('height', '100%', 'important');
+            }
+          }
+        } catch (e) {}
+        if (pauseTick % 3 === 0) pauseAdClickClose();
+      }
+      // 广告已经被站点收起时，撤掉我们的辅助样式
+      if (!document.querySelector('.maxPauseAd-container,.txp_full_screen_pause-bg,' +
+          '.txp_full_screen_pause-player-mask,div[data-role="creative-player-full-screen-pause-layer"],' +
+          '.as-pause_creative-wrapper,.mango-ad-layer,.as-pause-full_snapshot.small')) {
+        try { document.documentElement.classList.remove('vb-pause-ad'); } catch (e) {}
+      }
+    }
+
+    function pauseAdBegin(v) {
+      if (!HAS_PAUSE_AD || !v || v.tagName !== 'VIDEO' || v.ended) return;
+      if (document.visibilityState === 'hidden') return;
+      pauseVideo = v;
+      pauseUntil = Date.now() + 6000;
+      if (!pauseTimer) pauseTimer = setInterval(pauseAdRun, 120);
+      pauseAdRun();
+    }
+
+    document.addEventListener('pause', function (e) {
+      pauseAdBegin(e.target);
+    }, true);
+    document.addEventListener('play', function (e) {
+      if (e.target === pauseVideo) pauseAdStop();
+    }, true);
+    document.addEventListener('emptied', function (e) {
+      if (e.target === pauseVideo) pauseAdStop();
+    }, true);
 
     // 开屏/弹层广告：出现倒计时文字即视为广告覆盖层，向上找到广告容器隐藏。
     // 只藏最内层广告容器（display:none 让下面的页面内容立刻露出来），
@@ -177,6 +400,7 @@
         adInjectCss();
         adHideFeeds();
         adRemoveCarouselAds();
+        adRemoveGameAds();
         adHideSplash();
         adClickSkips();
       } catch (e) {}
