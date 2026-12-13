@@ -565,8 +565,11 @@ $env:VIDEOBOX_CDP_PORT = "9333"
 ```
 
 - `http://127.0.0.1:9333/json/list` 可看到页面目标（标题栏、菜单、内容，可能还有预载页）；
-- 带 CDP 端口的实例使用独立单实例 mutex，可与已安装版同时运行；
-- 同一个 profile 仍只能由一个实例使用，调试时建议用独立的 `LOCALAPPDATA` 或单独 profile。
+- 带 CDP 端口的实例使用独立单实例 mutex，所以可以和已安装版**同时运行**；
+- 但 WebView2 的 user data 目录同一时间只能被一个进程使用，而 profile 路径固定为 `%LOCALAPPDATA%\VideoBox\profile`。因此：
+  - **需要登录态/缓存调试时**：先退出已安装的 VideoBox，再用上面的命令启动开发版（不修改 `LOCALAPPDATA`），开发版会直接复用你桌面版的登录状态；
+  - **需要和已安装版同时运行**：才使用独立的 `LOCALAPPDATA`（例如 `$env:LOCALAPPDATA = 'D:\vb-dev-profile'`），代价是独立 profile、没有登录态；
+  - 不要为了“避免影响”而默认改 `LOCALAPPDATA`，否则调试页面永远是新 profile，登录态和线上问题都复现不出来。
 
 ### 更新诊断
 
