@@ -7,20 +7,25 @@ use tao::window::Window;
 use wry::{WebView, WebViewExtWindows};
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CloseWindow, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
-    ICON_BIG, ICON_SMALL, LoadIconW, SM_CXDRAG, SM_CYDRAG, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SETICON,
+    ICON_BIG, ICON_SMALL, LoadIconW, MB_ICONINFORMATION, MB_OK, MessageBoxW, SM_CXDRAG, SM_CYDRAG,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow,
+    WINDOWPLACEMENT, WM_SETICON,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+
+use std::path::PathBuf;
 
 use tao::event_loop::EventLoopProxy;
 
@@ -250,14 +255,26 @@ pub fn set_dark_window_background(window: &Window) {
 
 pub fn ensure_single_instance() {
     // 调试时通过 CDP 端口区分实例，便于在本机同时跑开发版和已安装版。
-    let dev_port = std::env::var("VIDEOBOX_CDP_PORT")
-        .ok()
-        .filter(|p| !p.is_empty());
+    let dev_port = crate::config::cdp_port();
     let mutex_name = match &dev_port {
         Some(port) => format!("VideoBox_SingleInstance_dev_{port}"),
         None => "VideoBox_SingleInstance".to_string(),
     };
     unsafe {
+        // 带调试口启动时，若正式实例正占着同一个 WebView2 profile，开发版会启动失败；
+        // 提前提示并退出，避免用户看到窗口闪退。
+        if dev_port.is_some() && using_default_profile() && normal_instance_running() {
+            let _ = MessageBoxW(
+                None,
+                &HSTRING::from(
+                    "请先退出正在运行的 VideoBox，再使用 --cdp 启动调试模式。\n\nWebView2 的 profile 同一时间只能被一个进程使用。",
+                ),
+                &HSTRING::from("VideoBox"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+            std::process::exit(1);
+        }
+
         // Raw HANDLE is Copy and not dropped; it stays valid for the process lifetime.
         let _ = CreateMutexW(None, false, &HSTRING::from(mutex_name));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -269,6 +286,39 @@ pub fn ensure_single_instance() {
                 let _ = SetForegroundWindow(hwnd);
             }
             std::process::exit(0);
+        }
+    }
+}
+
+/// 当前进程是否使用默认用户 profile（而不是调试时自定义的 LOCALAPPDATA）。
+fn using_default_profile() -> bool {
+    let current = crate::config::profile_dir();
+    let Some(user) = std::env::var_os("USERPROFILE") else {
+        return true;
+    };
+    let default = PathBuf::from(user)
+        .join("AppData")
+        .join("Local")
+        .join("VideoBox")
+        .join("profile");
+    current
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&default.to_string_lossy())
+}
+
+/// 正式实例（不带调试口）是否正在运行。
+fn normal_instance_running() -> bool {
+    unsafe {
+        match OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &HSTRING::from("VideoBox_SingleInstance"),
+        ) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
         }
     }
 }

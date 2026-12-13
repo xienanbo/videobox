@@ -560,14 +560,19 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ### CDP
 
 ```powershell
+# 方式一：启动参数（推荐，快捷方式也能直接带）
+.\target\debug\videobox.exe --cdp 9333
+
+# 方式二：环境变量
 $env:VIDEOBOX_CDP_PORT = "9333"
 .\target\debug\videobox.exe
 ```
 
+- `--cdp <port>` / `--cdp=<port>` 等价于 `VIDEOBOX_CDP_PORT`，命令行优先；
 - `http://127.0.0.1:9333/json/list` 可看到页面目标（标题栏、菜单、内容，可能还有预载页）；
-- 带 CDP 端口的实例使用独立单实例 mutex，所以可以和已安装版**同时运行**；
-- 但 WebView2 的 user data 目录同一时间只能被一个进程使用，而 profile 路径固定为 `%LOCALAPPDATA%\VideoBox\profile`。因此：
-  - **需要登录态/缓存调试时**：先退出已安装的 VideoBox，再用上面的命令启动开发版（不修改 `LOCALAPPDATA`），开发版会直接复用你桌面版的登录状态；
+- 带 CDP 端口的实例使用独立单实例 mutex；使用**独立 `LOCALAPPDATA`** 时可以和已安装版同时运行；
+- 但 WebView2 的 user data 目录同一时间只能被一个进程使用，而默认 profile 路径固定为 `%LOCALAPPDATA%\VideoBox\profile`。因此：
+  - **需要登录态/缓存调试时**：先退出已安装的 VideoBox，再用上面的命令启动开发版（不修改 `LOCALAPPDATA`），开发版会直接复用你桌面版的登录状态；如果没退出，`--cdp` 会弹窗提示先关闭正式实例；
   - **需要和已安装版同时运行**：才使用独立的 `LOCALAPPDATA`（例如 `$env:LOCALAPPDATA = 'D:\vb-dev-profile'`），代价是独立 profile、没有登录态；
   - 不要为了“避免影响”而默认改 `LOCALAPPDATA`，否则调试页面永远是新 profile，登录态和线上问题都复现不出来。
 

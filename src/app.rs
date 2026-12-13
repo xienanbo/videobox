@@ -703,7 +703,7 @@ fn browser_args() -> String {
          --disable-features=CalculateNativeWinOcclusion \
          --disk-cache-size=536870912",
     );
-    if let Ok(port) = std::env::var("VIDEOBOX_CDP_PORT") {
+    if let Some(port) = crate::config::cdp_port() {
         args.push_str(&format!(
             " --remote-debugging-port={port} --remote-allow-origins=*"
         ));

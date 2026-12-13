@@ -43,6 +43,9 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
+    // --cdp <port> / --cdp=<port>：等价于 VIDEOBOX_CDP_PORT，方便快捷方式直接带调试口启动
+    config::set_cli_cdp_port(config::cdp_arg(&args).map(|port| port.to_string()));
+
     platform::ensure_single_instance();
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
